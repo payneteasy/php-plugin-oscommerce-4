@@ -66,14 +66,6 @@ class payneteasy extends ModulePayment {
         $this->order_status = MODULE_PAYMENT_PAYNETEASY_ORDER_STATUS_ID;
         $this->paid_status = 0;
         
-        //remove keys if validate key false in last submit
-        if( defined('MODULE_PAYMENT_PAYNETEASY_VALIDATEKEY') && MODULE_PAYMENT_PAYNETEASY_VALIDATEKEY == "No" ) {
-            tep_db_query("UPDATE ".TABLE_PLATFORMS_CONFIGURATION." SET configuration_value='' WHERE configuration_key='MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID' AND platform_id='".(int)$platform_id."'");
-            tep_db_query("UPDATE ".TABLE_PLATFORMS_CONFIGURATION." SET configuration_value='' WHERE configuration_key='MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY' AND platform_id='".(int)$platform_id."'");
-            tep_db_query("UPDATE ".TABLE_PLATFORMS_CONFIGURATION." SET configuration_value='' WHERE configuration_key='MODULE_PAYMENT_PAYNETEASY_LOGIN' AND platform_id='".(int)$platform_id."'");
-            tep_db_query("UPDATE ".TABLE_PLATFORMS_CONFIGURATION." SET configuration_value='' WHERE configuration_key='MODULE_PAYMENT_PAYNETEASY_AUTHTOKEN' AND platform_id='".(int)$platform_id."'");
-        }
-        
         if( $this->manager ) {
             $platform_id  = $this->manager->getPlatformId();
             $return_url = \Yii::$app->urlManager->createUrl('payneteasy/return-payment');
@@ -600,10 +592,12 @@ class payneteasy extends ModulePayment {
             'orders_payment_module'   => $this->code,
             'orders_payment_status'   => \common\helpers\OrderPayment::OPYS_SUCCESSFUL,
         ])->exists();
-        $recorded = \common\models\OrdersPayment::find()->where([
+        // A record of this gateway transaction; an answer without a transaction id matches nothing
+        $transactionId = trim((string) ($status['paynet-order-id'] ?? ''));
+        $recorded = $transactionId !== '' && \common\models\OrdersPayment::find()->where([
             'orders_payment_order_id'       => $order->order_id,
             'orders_payment_module'         => $this->code,
-            'orders_payment_transaction_id' => $status['paynet-order-id'] ?? '',
+            'orders_payment_transaction_id' => $transactionId,
         ])->exists();
 
         if ($paid || $recorded) {
@@ -1059,12 +1053,11 @@ class payneteasy extends ModulePayment {
 
             $response = $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
 
-            // Only one attempt: its answer is used as it is
-            if (count($attempts) == 1) {
-                return $response;
+            // The gateway answers for any transaction id: use only answers for this attempt
+            // of this order, also when the order has one attempt only
+            if (trim((string) ($response['paynet-order-id'] ?? '')) !== (string) $paynet_order_id) {
+                continue;
             }
-
-            // The gateway answers for any transaction id: use only answers for this order
             if (isset($response['merchant-order-id']) && trim((string) $response['merchant-order-id']) !== (string) $order->order_id) {
                 continue;
             }
