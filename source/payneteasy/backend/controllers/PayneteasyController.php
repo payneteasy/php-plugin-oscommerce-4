@@ -90,8 +90,7 @@ class PayneteasyController extends \backend\controllers\Sceleton {
 
         $post = \Yii::$app->request->post();
 
-        if( !$post['platform_id'] ) $this->showError('The Platform ID is missing.');
-        elseif( !$post['opyID'] ) $this->showError('The Payment ID is missing.');
+        if( !$post['opyID'] ) $this->showError('The Payment ID is missing.');
         elseif( !$post['amount'] ) $this->showError('The amount is missing.');
         elseif( !is_numeric($post['amount']) ) $this->showError('The amount is invalid.');
 
@@ -125,10 +124,12 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             $transactionId  = (string)$paymentRecord["orders_payment_transaction_id"];
 
             $orderPaymentAmountAvailable = \common\helpers\OrderPayment::getAmountAvailable($paymentRecord);
+            // The gateway takes the amount in cents: a part of a cent is not a refund
+            $post['amount'] = round((float)$post['amount'], 2);
             if ($post['amount'] > $orderPaymentAmountAvailable) {
-                $post['amount'] = $orderPaymentAmountAvailable;
+                $post['amount'] = round((float)$orderPaymentAmountAvailable, 2);
             }
-            if ($post['amount'] <= 0) {
+            if ($post['amount'] < 0.01) {
                 $this->showError('Amount already refunded!');
             }
             if ($post['amount'] < $orderPaymentAmountAvailable) {
@@ -146,11 +147,16 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             if (is_object($managerInstance)) {
                 $orderInstance = $managerInstance->getOrderInstanceWithId('\common\classes\Order', (int)$order_id);
                 if (is_object($orderInstance)) {
-                    Yii::$app->get('platform')->config((int)$post['platform_id'])->constant_up();
-                    $managerInstance->set('platform_id', (int)$post['platform_id']);
+                    // The keys of the platform the order belongs to, not of a platform from the request
+                    $platformId = (int)($orderInstance->info['platform_id'] ?? 0);
+                    if ($platformId > 0) {
+                        Yii::$app->get('platform')->config($platformId)->constant_up();
+                        $managerInstance->set('platform_id', $platformId);
+                    }
                 }
             }
         }
+        if (empty($platformId)) $this->showError('The platform of the order is not found.');
 
         $sandbox = MODULE_PAYMENT_PAYNETEASY_SANDBOX;
         $action_url = MODULE_PAYMENT_PAYNETEASY_LIVE_URL;
