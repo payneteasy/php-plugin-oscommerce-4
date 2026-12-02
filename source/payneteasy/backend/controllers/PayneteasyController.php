@@ -68,7 +68,11 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         $post = \Yii::$app->request->post();
         $opyID = $post['opyID'];
         $paymentRecord = \common\helpers\OrderPayment::getRecord($opyID);
-        if ($paymentRecord instanceof \common\models\OrdersPayment) {
+        // Only a payment record of this module, not a refund record or a record of another module
+        if ($paymentRecord instanceof \common\models\OrdersPayment
+            && (string) $paymentRecord["orders_payment_module"] === 'payneteasy'
+            && (int) $paymentRecord["orders_payment_is_credit"] === 0
+            && (int) $paymentRecord["orders_payment_id_parent"] === 0) {
             $orderPaymentAmountAvailable = \common\helpers\OrderPayment::getAmountAvailable($paymentRecord);
             $result = array(
                 'amount' => sprintf("%1.2f",$orderPaymentAmountAvailable),
@@ -116,7 +120,11 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         $partialRefund = false;
         $opyID = $post['opyID'];
         $paymentRecord = \common\helpers\OrderPayment::getRecord($opyID);
-        if ($paymentRecord instanceof \common\models\OrdersPayment) {
+        // Only a payment record of this module, not a refund record or a record of another module
+        if ($paymentRecord instanceof \common\models\OrdersPayment
+            && (string) $paymentRecord["orders_payment_module"] === 'payneteasy'
+            && (int) $paymentRecord["orders_payment_is_credit"] === 0
+            && (int) $paymentRecord["orders_payment_id_parent"] === 0) {
             $order_id       = $paymentRecord["orders_payment_order_id"];
             $order_currency = $paymentRecord["orders_payment_currency"];
             $currency_value = $paymentRecord["orders_payment_currency_rate"];
@@ -126,13 +134,15 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             $orderPaymentAmountAvailable = \common\helpers\OrderPayment::getAmountAvailable($paymentRecord);
             // The gateway takes the amount in cents: a part of a cent is not a refund
             $post['amount'] = round((float)$post['amount'], 2);
-            if ($post['amount'] > $orderPaymentAmountAvailable) {
-                $post['amount'] = round((float)$orderPaymentAmountAvailable, 2);
+            // Amounts are compared in cents: 10.10 and 10.1000001 are the same amount
+            $availableCents = (int) round((float)$orderPaymentAmountAvailable * 100);
+            if ((int) round($post['amount'] * 100) > $availableCents) {
+                $post['amount'] = $availableCents / 100;
             }
-            if ($post['amount'] < 0.01) {
+            if ((int) round($post['amount'] * 100) < 1) {
                 $this->showError('Amount already refunded!');
             }
-            if ($post['amount'] < $orderPaymentAmountAvailable) {
+            if ((int) round($post['amount'] * 100) < $availableCents) {
                 $partialRefund = true;
             }
         } else {
