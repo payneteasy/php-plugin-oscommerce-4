@@ -442,7 +442,15 @@ class payneteasy extends ModulePayment {
     function after_process()
     {
         $order = $this->manager->getOrderInstance();
-        $response = $this->_start_transaction($order);
+
+        try {
+            $response = $this->_start_transaction($order);
+        } catch (\Exception $e) {
+            // No answer to the payment request: the gateway may have accepted it.
+            // The order keeps its status, the gateway callback records the result.
+            $this->addOrderNote($order->order_id, 'PaynetEasy: no answer from the gateway to the payment request. Check the payment in the PaynetEasy account before taking another one.');
+            $this->redirectToPaymentStep('unknown');
+        }
 
         // The gateway did not accept the sale: the order is not left as placed,
         // the customer goes back to the payment step
@@ -454,26 +462,31 @@ class payneteasy extends ModulePayment {
             $this->redirectToPaymentStep('not_accepted');
         }
 
-        $status = $this->getPaymentStatus($order);
+        $status = $this->safePaymentStatus($order);
 
         // A card sale without a 3-D Secure page is usually finished within seconds:
         // wait for its result, the customer does not come back through the gateway
         if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct') {
             for ($attempt = 0; $attempt < 10 && trim($status['status'] ?? '') === 'processing' && empty($status['html']); $attempt++) {
                 sleep(1);
-                $status = $this->getPaymentStatus($order);
+                $status = $this->safePaymentStatus($order);
             }
         }
 
-        if (trim($status['status'] ?? '') == 'processing') {
-            if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form') {
+        // Not a final result (in progress, unknown status or no usable answer):
+        // the order is not shown as placed and paid
+        if (!$this->isFinalStatus($status)) {
+            if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
+                && strpos((string) ($response['redirect-url'] ?? ''), 'https://') === 0) {
                 tep_redirect($response['redirect-url']);
-            } elseif (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct') {
-                if (MODULE_PAYMENT_PAYNETEASY_THREE_D_SECURE == 'Yes') {
-                    print $status['html'];
-                }
             }
-            return;
+            if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct' && !empty($status['html'])) {
+                // The 3-D Secure page of the gateway; it returns the customer to the result page
+                print $status['html'];
+                exit;
+            }
+            // The customer waits on the result page until the gateway gives the result
+            tep_redirect($this->resultUrl($order));
         }
 
         // The server callback may record the same result at the same time
@@ -481,7 +494,7 @@ class payneteasy extends ModulePayment {
 
         // Recorded by the callback already (or being recorded): the customer sees the result itself
         if ($result === 'recorded' || $result === 'busy') {
-            $state = trim((string) ($status['status'] ?? ''));
+            $state = $this->finalState($status);
             $result = $state === 'approved' ? 'paid' : $state;
         }
 
@@ -499,18 +512,31 @@ class payneteasy extends ModulePayment {
     public function call_webhooks() {
         $orderId = (string) ($_REQUEST['merchant_order'] ?? $_REQUEST['orders_id'] ?? '');
 
-        // Only orders sent to the gateway by this module
-        if (!ctype_digit($orderId) || !tep_db_fetch_array(tep_db_query(
+        // Only orders sent to the gateway by this module; a callback for a payment whose
+        // answer to the payment request was lost is accepted once the gateway confirms it
+        if (!ctype_digit($orderId) || (!tep_db_fetch_array(tep_db_query(
             "SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = " . (int) $orderId
-        ))) {
+        )) && !$this->adoptCallbackPayment((int) $orderId))) {
             http_response_code(400);
             exit('error');
         }
 
         $order = $this->manager->getOrderInstanceWithId('\common\classes\Order', (int) $orderId);
-        $status = $this->getPaymentStatus($order);
+
+        try {
+            $status = $this->getPaymentStatus($order);
+        } catch (\Exception $e) {
+            // No answer from the gateway: the gateway repeats the notification, the customer waits
+            http_response_code(503);
+            $this->waitPage($order);
+        }
 
         $result = $this->applyStatus($order, $status);
+
+        if ($result === 'recorded') {
+            $state = $this->finalState($status);
+            $result = $state === 'approved' ? 'paid' : $state;
+        }
 
         if ($result === 'busy') {
             // The other request records the result; the gateway repeats the notification
@@ -536,9 +562,113 @@ class payneteasy extends ModulePayment {
             echo '</div>';
             $this->clearCart($order);
         } else {
-            // Recorded before, or not final yet
-            exit('ok');
+            // Not final yet: the customer waits, the page asks again
+            $this->waitPage($order);
         }
+    }
+
+    /**
+     * Status of the order payment; a failed request gives no status (the result is not known)
+     */
+    private function safePaymentStatus($order)
+    {
+        try {
+            return $this->getPaymentStatus($order);
+        } catch (\Exception $e) {
+            return ['status' => ''];
+        }
+    }
+
+    /**
+     * Final gateway status: approved, declined (filtered is a decline) or error; '' otherwise
+     */
+    private function finalState(array $status)
+    {
+        $state = trim((string) ($status['status'] ?? ''));
+        if ($state === 'filtered') {
+            return 'declined';
+        }
+
+        return in_array($state, ['approved', 'declined', 'error'], true) ? $state : '';
+    }
+
+    private function isFinalStatus(array $status)
+    {
+        return $this->finalState($status) !== '';
+    }
+
+    /**
+     * The result page of the order: the return address of the gateway
+     */
+    private function resultUrl($order)
+    {
+        return tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . (int) $order->order_id, 'SSL');
+    }
+
+    /**
+     * A page that asks again in a few seconds; the gateway only needs the answer code
+     */
+    private function waitPage($order)
+    {
+        header('Cache-Control: no-store');
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex">'
+            . '<meta http-equiv="refresh" content="5;url=' . htmlspecialchars($this->resultUrl($order), ENT_QUOTES, 'UTF-8') . '"></head>'
+            . '<body><div style="text-align: center;width: 100%;"><p>The payment is being processed. This page will refresh in a few seconds; please do not pay again.</p></div></body></html>';
+        exit;
+    }
+
+    /**
+     * A callback names a payment the shop has no record of (the answer to the payment
+     * request was lost): the payment is recorded for the order only when the gateway
+     * says it belongs to this order.
+     */
+    private function adoptCallbackPayment($orderId)
+    {
+        $paynetId = (string) ($_REQUEST['orderid'] ?? '');
+        if ($orderId <= 0 || !preg_match('/^\d{1,20}$/', $paynetId)) {
+            return false;
+        }
+
+        $row = tep_db_fetch_array(tep_db_query(
+            "SELECT payment_class FROM " . TABLE_ORDERS . " WHERE orders_id = '" . (int) $orderId . "'"
+        ));
+        if (!$row || $row['payment_class'] !== $this->code) {
+            return false;
+        }
+
+        $sandbox = MODULE_PAYMENT_PAYNETEASY_SANDBOX == 'Yes';
+        $action_url = $sandbox ? MODULE_PAYMENT_PAYNETEASY_SANDBOX_URL : MODULE_PAYMENT_PAYNETEASY_LIVE_URL;
+        $paynetApi = new PaynetApi(
+            MODULE_PAYMENT_PAYNETEASY_LOGIN,
+            MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY,
+            MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID,
+            MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD,
+            $sandbox
+        );
+        $data = [
+            'login' => MODULE_PAYMENT_PAYNETEASY_LOGIN,
+            'client_orderid' => (string) $orderId,
+            'orderid' => $paynetId,
+        ];
+        $data['control'] = $this->signStatusRequest($data, MODULE_PAYMENT_PAYNETEASY_LOGIN, MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY);
+
+        try {
+            $response = $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
+        } catch (\Exception $e) {
+            return false;
+        }
+
+        // The gateway answers for any id: only an answer about this payment of this order counts
+        if (trim((string) ($response['paynet-order-id'] ?? '')) !== $paynetId
+            || trim((string) ($response['merchant-order-id'] ?? '')) !== (string) $orderId
+            || trim((string) ($response['status'] ?? '')) === '') {
+            return false;
+        }
+
+        $this->ensurePaymentsTable();
+        tep_db_query("INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) VALUES (" . $paynetId . ", " . (int) $orderId . ")");
+
+        return true;
     }
 
     /**
@@ -554,9 +684,9 @@ class payneteasy extends ModulePayment {
      */
     private function applyStatus($order, array $status)
     {
-        $state = trim((string) ($status['status'] ?? ''));
-        if (!in_array($state, ['approved', 'declined', 'error'], true)) {
-            return $state;
+        $state = $this->finalState($status);
+        if ($state === '') {
+            return trim((string) ($status['status'] ?? ''));
         }
 
         $lock = 'payneteasy_order_' . (int) $order->order_id;
@@ -731,6 +861,7 @@ class payneteasy extends ModulePayment {
             'not_accepted' => 'The payment could not be started. Please try again or choose another payment method.',
             'declined'     => 'The payment was declined. Please try again or choose another payment method.',
             'check'        => self::TEXT_PAYMENT_TO_CHECK,
+            'unknown'      => 'The result of the payment is not known yet. Please do not pay again: check the order in your account or contact us.',
         ];
         $code = is_string($_GET['error'] ?? null) ? $_GET['error'] : '';
 
