@@ -451,8 +451,7 @@ class payneteasy extends ModulePayment {
                 'comments' => 'PaynetEasy: the payment request was not accepted',
                 'customer_notified' => 0,
             ]);
-            $message = trim((string) ($response['error-message'] ?? ''));
-            tep_redirect(tep_href_link(FILENAME_CHECKOUT_PAYMENT, 'payment_error=' . $this->code . ($message !== '' ? '&error=' . urlencode($message) : ''), 'SSL'));
+            $this->redirectToPaymentStep('not_accepted');
         }
 
         $status = $this->getPaymentStatus($order);
@@ -466,8 +465,7 @@ class payneteasy extends ModulePayment {
             }
         }
 
-        $reset_cart = false;
-        if (trim($status['status']) == 'processing') {
+        if (trim($status['status'] ?? '') == 'processing') {
             if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form') {
                 tep_redirect($response['redirect-url']);
             } elseif (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct') {
@@ -475,87 +473,26 @@ class payneteasy extends ModulePayment {
                     print $status['html'];
                 }
             }
-        } elseif ((trim($status['status']) == 'approved' || $status['status'] == 'approved') && !$this->isPaidInFull($order, $status)) {
-            // The paid amount is not the order total: nothing is recorded as paid
-            $this->addOrderNote($order->order_id, $this->mismatchNote($status));
-            tep_redirect(tep_href_link(FILENAME_CHECKOUT_PAYMENT, 'payment_error=' . $this->code . '&error=' . urlencode(self::TEXT_PAYMENT_TO_CHECK), 'SSL', false));
-        } elseif (trim($status['status']) == 'approved' || $status['status'] == 'approved') {
-            $reset_cart = true;
-            $orderPayment = new \common\models\OrdersPayment();
-            $orderPayment->orders_payment_module = $this->code;
-            $orderPayment->orders_payment_module_name = $this->title;
-            $orderPayment->orders_payment_transaction_id = (string) ($status['paynet-order-id'] ?? '');
-            $orderPayment->orders_payment_id_parent = 0;
-            $orderPayment->orders_payment_order_id = $order->order_id;
-            $orderPayment->orders_payment_is_credit = 0;
-            $orderPayment->orders_payment_status = \common\helpers\OrderPayment::OPYS_SUCCESSFUL;
-            $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
-            $orderPayment->orders_payment_currency = trim($order->info['currency']);
-            $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
-            $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
-            $orderPayment->orders_payment_transaction_status = 'OK';
-            $orderPayment->orders_payment_transaction_commentary = '';
-            $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
-            $orderPayment->orders_payment_transaction_full = json_encode($response);
-            $orderPayment->save();
-            \common\helpers\Order::setStatus($order->order_id, 100006, [
-                'comments' => '',
-                'customer_notified' => 0,
-            ]);
-        } elseif (trim($status['status']) == 'error' || $status['status'] == 'error') {
-            $reset_cart = true;
-            $orderPayment = new \common\models\OrdersPayment();
-            $orderPayment->orders_payment_module = $this->code;
-            $orderPayment->orders_payment_module_name = $this->title;
-            $orderPayment->orders_payment_transaction_id = (string) ($status['paynet-order-id'] ?? '');
-            $orderPayment->orders_payment_id_parent = 0;
-            $orderPayment->orders_payment_order_id = $order->order_id;
-            $orderPayment->orders_payment_is_credit = 0;
-            $orderPayment->orders_payment_status = \common\helpers\OrderPayment::OPYS_CANCELLED;
-            $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
-            $orderPayment->orders_payment_currency = trim($order->info['currency']);
-            $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
-            $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
-            $orderPayment->orders_payment_transaction_status = '';
-            $orderPayment->orders_payment_transaction_commentary = '';
-            $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
-            $orderPayment->orders_payment_transaction_full = json_encode($status);
-            $orderPayment->save();
-            \common\helpers\Order::setStatus($order->order_id, 5, [
-                'comments' => '',
-                'customer_notified' => 0,
-            ]);
-            $error_url = tep_href_link(FILENAME_CHECKOUT_PAYMENT, 'payment_error=' . $this->code . (tep_not_null($status['error-message'] ?? '') ? '&error=' . urlencode($status['error-message']) : ''), 'SSL', false);
-            tep_redirect($error_url);
-        } elseif (trim($status['status']) == 'declined') {
-            $reset_cart = true;
-            $orderPayment = new \common\models\OrdersPayment();
-            $orderPayment->orders_payment_module = $this->code;
-            $orderPayment->orders_payment_module_name = $this->title;
-            $orderPayment->orders_payment_transaction_id = (string) ($status['paynet-order-id'] ?? '');
-            $orderPayment->orders_payment_id_parent = 0;
-            $orderPayment->orders_payment_order_id = $order->order_id;
-            $orderPayment->orders_payment_is_credit = 0;
-            $orderPayment->orders_payment_status = \common\helpers\OrderPayment::OPYS_CANCELLED;
-            $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
-            $orderPayment->orders_payment_currency = trim($order->info['currency']);
-            $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
-            $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
-            $orderPayment->orders_payment_transaction_status = '';
-            $orderPayment->orders_payment_transaction_commentary = '';
-            $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
-            $orderPayment->orders_payment_transaction_full = json_encode($status);
-            $orderPayment->save();
-            \common\helpers\Order::setStatus($order->order_id, 5, [
-                'comments' => '',
-                'customer_notified' => 0,
-            ]);
-            $error_url = tep_href_link(FILENAME_CHECKOUT_PAYMENT, 'payment_error=' . $this->code . (tep_not_null($status['error-message'] ?? '') ? '&error=' . urlencode($status['error-message']) : ''), 'SSL', false);
-            tep_redirect($error_url);
+            return;
         }
-        if ($reset_cart) {
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET_ATTRIBUTES . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
+
+        // The server callback may record the same result at the same time
+        $result = $this->applyStatus($order, $status);
+
+        // Recorded by the callback already (or being recorded): the customer sees the result itself
+        if ($result === 'recorded' || $result === 'busy') {
+            $state = trim((string) ($status['status'] ?? ''));
+            $result = $state === 'approved' ? 'paid' : $state;
+        }
+
+        if ($result === 'mismatch') {
+            $this->redirectToPaymentStep('check');
+        }
+        if (in_array($result, ['approved', 'paid', 'declined', 'error'], true)) {
+            $this->clearCart($order);
+        }
+        if ($result === 'declined' || $result === 'error') {
+            $this->redirectToPaymentStep('declined');
         }
     }
 
@@ -572,132 +509,164 @@ class payneteasy extends ModulePayment {
 
         $order = $this->manager->getOrderInstanceWithId('\common\classes\Order', (int) $orderId);
         $status = $this->getPaymentStatus($order);
-        $status['status'] = trim($status['status'] ?? '');
 
-        // The customer return and the server callback come almost together:
-        // only one request at a time checks and records the payment of an order.
-        $lock = 'payneteasy_order_' . (int) $orderId;
-        tep_db_query("SELECT GET_LOCK('" . $lock . "', 15)");
-        register_shutdown_function(function () use ($lock) {
-            try {
-                tep_db_query("SELECT RELEASE_LOCK('" . $lock . "')");
-            } catch (\Throwable $e) {
-                // the lock is released with the connection
-            }
-        });
+        $result = $this->applyStatus($order, $status);
 
-        // A repeated return or callback, or a paid order, is not processed again.
-        $paid = \common\models\OrdersPayment::find()->where([
-            'orders_payment_order_id' => $order->order_id,
-            'orders_payment_module'   => $this->code,
-            'orders_payment_status'   => \common\helpers\OrderPayment::OPYS_SUCCESSFUL,
-        ])->exists();
-        // A record of this gateway transaction; an answer without a transaction id matches nothing
-        $transactionId = trim((string) ($status['paynet-order-id'] ?? ''));
-        $recorded = $transactionId !== '' && \common\models\OrdersPayment::find()->where([
-            'orders_payment_order_id'       => $order->order_id,
-            'orders_payment_module'         => $this->code,
-            'orders_payment_transaction_id' => $transactionId,
-        ])->exists();
-
-        if ($paid || $recorded) {
-            if ($paid) {
-                tep_redirect(HTTP_SERVER.'/checkout/success?order_id='.$order->order_id);
-            }
-            exit('ok');
+        if ($result === 'busy') {
+            // The other request records the result; the gateway repeats the notification
+            http_response_code(503);
+            exit('busy');
         }
-        if ((trim($status['status']) == 'approved' || $status['status'] == 'approved') && !$this->isPaidInFull($order, $status)) {
-            // The paid amount is not the order total: nothing is recorded as paid
-            $this->addOrderNote($order->order_id, $this->mismatchNote($status));
+        if ($result === 'paid' || $result === 'approved') {
+            if ($result === 'approved') {
+                $this->clearCart($order);
+            }
+            tep_redirect(HTTP_SERVER.'/checkout/success?order_id='.$order->order_id);
+        }
+        if ($result === 'mismatch') {
             echo '<div class="error" style="text-align: center;width: 100%;">';
             echo '<p>' . htmlspecialchars(self::TEXT_PAYMENT_TO_CHECK, ENT_QUOTES, 'UTF-8') . '</p>';
             echo '<p><a class="btn-1 btn-buy" href="'.HTTP_SERVER.'">Return on homepage</a></p>';
             echo '</div>';
-        } elseif (trim($status['status']) == 'approved' || $status['status'] == 'approved') {
-            $orderPayment = new \common\models\OrdersPayment();
-            $orderPayment->orders_payment_module = $this->code;
-            $orderPayment->orders_payment_module_name = $this->title;
-            $orderPayment->orders_payment_transaction_id = (string) ($status['paynet-order-id'] ?? '');
-            $orderPayment->orders_payment_id_parent = 0;
-            $orderPayment->orders_payment_order_id = $order->order_id;
-            $orderPayment->orders_payment_is_credit = 0;
-            $orderPayment->orders_payment_status = \common\helpers\OrderPayment::OPYS_SUCCESSFUL;
-            $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
-            $orderPayment->orders_payment_currency = trim($order->info['currency']);
-            $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
-            $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
-            $orderPayment->orders_payment_transaction_status = 'OK';
-            $orderPayment->orders_payment_transaction_commentary = '';
-            $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
-            $orderPayment->orders_payment_transaction_full = json_encode($status);
-            $orderPayment->save();
-            \common\helpers\Order::setStatus($order->order_id, 100006, [
-                'comments' => '',
-                'customer_notified' => 0,
-            ]);
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET_ATTRIBUTES . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
-
-            tep_redirect(HTTP_SERVER.'/checkout/success?order_id='.$order->order_id);
-        } elseif (trim($status['status']) == 'error' || $status['status'] == 'error') {
-            $orderPayment = new \common\models\OrdersPayment();
-            $orderPayment->orders_payment_module = $this->code;
-            $orderPayment->orders_payment_module_name = $this->title;
-            $orderPayment->orders_payment_transaction_id = (string) ($status['paynet-order-id'] ?? '');
-            $orderPayment->orders_payment_id_parent = 0;
-            $orderPayment->orders_payment_order_id = $order->order_id;
-            $orderPayment->orders_payment_is_credit = 0;
-            $orderPayment->orders_payment_status = \common\helpers\OrderPayment::OPYS_CANCELLED;
-            $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
-            $orderPayment->orders_payment_currency = trim($order->info['currency']);
-            $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
-            $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
-            $orderPayment->orders_payment_transaction_status = '';
-            $orderPayment->orders_payment_transaction_commentary = '';
-            $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
-            $orderPayment->orders_payment_transaction_full = json_encode($status);
-            $orderPayment->save();
-            \common\helpers\Order::setStatus($order->order_id, 5, [
-                'comments' => '',
-                'customer_notified' => 0,
-            ]);
-            echo '<div class="error" style="text-align: center;width: 100%;">';
-            echo '<p>Error:</p>';
+        } elseif ($result === 'error' || $result === 'declined') {
+            echo '<div class="' . ($result === 'error' ? 'error' : 'declined') . '" style="text-align: center;width: 100%;">';
+            echo '<p>' . ($result === 'error' ? 'Error:' : 'Your payment was declined') . '</p>';
             echo htmlspecialchars($status['error-message'] ?? '', ENT_QUOTES, 'UTF-8');
             echo '<p><a class="btn-1 btn-buy" href="'.HTTP_SERVER.'">Return on homepage</a></p>';
             echo '</div>';
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET_ATTRIBUTES . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
-        } elseif (trim($status['status']) == 'declined') {
-            $orderPayment = new \common\models\OrdersPayment();
-            $orderPayment->orders_payment_module = $this->code;
-            $orderPayment->orders_payment_module_name = $this->title;
-            $orderPayment->orders_payment_transaction_id = (string) ($status['paynet-order-id'] ?? '');
-            $orderPayment->orders_payment_id_parent = 0;
-            $orderPayment->orders_payment_order_id = $order->order_id;
-            $orderPayment->orders_payment_is_credit = 0;
-            $orderPayment->orders_payment_status = \common\helpers\OrderPayment::OPYS_CANCELLED;
-            $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
-            $orderPayment->orders_payment_currency = trim($order->info['currency']);
-            $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
-            $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
-            $orderPayment->orders_payment_transaction_status = '';
-            $orderPayment->orders_payment_transaction_commentary = '';
-            $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
-            $orderPayment->orders_payment_transaction_full = json_encode($status);
-            $orderPayment->save();
-            \common\helpers\Order::setStatus($order->order_id, 5, [
-                'comments' => '',
-                'customer_notified' => 0,
-            ]);
-            echo '<div class="declined" style="text-align: center;width: 100%;">';
-            echo '<p>Your payment was declined</p>';
-            echo htmlspecialchars($status['error-message'] ?? '', ENT_QUOTES, 'UTF-8');
-            echo '<p><a class="btn-1 btn-buy" href="'.HTTP_SERVER.'">Return on homepage</a></p>';
-            echo '</div>';
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
-            tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET_ATTRIBUTES . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
+            $this->clearCart($order);
+        } else {
+            // Recorded before, or not final yet
+            exit('ok');
         }
+    }
+
+    /**
+     * Records the gateway result of the order once, under the lock of the order:
+     * the customer return and the server callback come almost together.
+     *
+     * The order status is changed only while the order waits for its payment
+     * (the status it was placed with, or the status of a failed attempt):
+     * a status set by the merchant is kept, an approved payment is still recorded.
+     *
+     * @return string paid (recorded before), approved, mismatch, declined, error,
+     *                recorded (this result was recorded before), busy, or the not final status
+     */
+    private function applyStatus($order, array $status)
+    {
+        $state = trim((string) ($status['status'] ?? ''));
+        if (!in_array($state, ['approved', 'declined', 'error'], true)) {
+            return $state;
+        }
+
+        $lock = 'payneteasy_order_' . (int) $order->order_id;
+        $locked = tep_db_fetch_array(tep_db_query("SELECT GET_LOCK('" . $lock . "', 30) AS l"));
+        if ((string) ($locked['l'] ?? '') !== '1') {
+            return 'busy';
+        }
+
+        try {
+            $paid = \common\models\OrdersPayment::find()->where([
+                'orders_payment_order_id' => $order->order_id,
+                'orders_payment_module'   => $this->code,
+                'orders_payment_status'   => \common\helpers\OrderPayment::OPYS_SUCCESSFUL,
+            ])->exists();
+            if ($paid) {
+                return 'paid';
+            }
+
+            // A record of this gateway transaction; an answer without a transaction id matches nothing
+            $transactionId = trim((string) ($status['paynet-order-id'] ?? ''));
+            if ($transactionId !== '' && \common\models\OrdersPayment::find()->where([
+                'orders_payment_order_id'       => $order->order_id,
+                'orders_payment_module'         => $this->code,
+                'orders_payment_transaction_id' => $transactionId,
+            ])->exists()) {
+                return 'recorded';
+            }
+
+            if ($state === 'approved' && !$this->isPaidInFull($order, $status)) {
+                // The paid amount is not the order total: nothing is recorded as paid
+                $this->addOrderNote($order->order_id, $this->mismatchNote($status));
+                return 'mismatch';
+            }
+
+            $approved = $state === 'approved';
+            $this->savePayment($order, $status, $approved);
+
+            if ($this->mayChangeOrderStatus($order->order_id)) {
+                \common\helpers\Order::setStatus($order->order_id, $approved ? 100006 : 5, [
+                    'comments' => '',
+                    'customer_notified' => 0,
+                ]);
+            } elseif ($approved) {
+                $this->addOrderNote($order->order_id, 'PaynetEasy: payment ' . preg_replace('/[^0-9]/', '', $transactionId)
+                    . ' was approved and recorded. The order status set before is kept.');
+            }
+
+            return $state;
+        } finally {
+            tep_db_query("SELECT RELEASE_LOCK('" . $lock . "')");
+        }
+    }
+
+    /**
+     * True while the order waits for its payment: it has the status it was placed
+     * with, or the status of a failed attempt
+     */
+    private function mayChangeOrderStatus($order_id)
+    {
+        $row = tep_db_fetch_array(tep_db_query(
+            "SELECT orders_status FROM " . TABLE_ORDERS . " WHERE orders_id = '" . (int) $order_id . "'"
+        ));
+        if (!$row) {
+            return false;
+        }
+
+        $waiting = [5, (int) (defined('DEFAULT_ORDERS_STATUS_ID') ? DEFAULT_ORDERS_STATUS_ID : 1)];
+        if ((int) $this->order_status > 0) {
+            $waiting[] = (int) $this->order_status;
+        }
+
+        return in_array((int) $row['orders_status'], $waiting, true);
+    }
+
+    /**
+     * Payment record of the gateway result: successful for an approved sale, cancelled otherwise
+     */
+    private function savePayment($order, array $status, $approved)
+    {
+        $orderPayment = new \common\models\OrdersPayment();
+        $orderPayment->orders_payment_module = $this->code;
+        $orderPayment->orders_payment_module_name = $this->title;
+        $orderPayment->orders_payment_transaction_id = (string) ($status['paynet-order-id'] ?? '');
+        $orderPayment->orders_payment_id_parent = 0;
+        $orderPayment->orders_payment_order_id = $order->order_id;
+        $orderPayment->orders_payment_is_credit = 0;
+        $orderPayment->orders_payment_status = $approved ? \common\helpers\OrderPayment::OPYS_SUCCESSFUL : \common\helpers\OrderPayment::OPYS_CANCELLED;
+        $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
+        $orderPayment->orders_payment_currency = trim($order->info['currency']);
+        $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
+        $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
+        $orderPayment->orders_payment_transaction_status = $approved ? 'OK' : '';
+        $orderPayment->orders_payment_transaction_commentary = '';
+        $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
+        $orderPayment->orders_payment_transaction_full = json_encode($status);
+        $orderPayment->save();
+    }
+
+    private function clearCart($order)
+    {
+        tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
+        tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET_ATTRIBUTES . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
+    }
+
+    /**
+     * Back to the payment step with a message chosen by its code: no text comes from the address
+     */
+    private function redirectToPaymentStep($code)
+    {
+        tep_redirect(tep_href_link(FILENAME_CHECKOUT_PAYMENT, 'payment_error=' . $this->code . '&error=' . urlencode($code), 'SSL', false));
     }
 
     /**
@@ -757,9 +726,16 @@ class payneteasy extends ModulePayment {
 
     function get_error()
     {
-        $error = array('title' => 'Payment error',
-            'error' => htmlspecialchars(stripslashes(urldecode($_GET['error'] ?? '')), ENT_QUOTES, 'UTF-8'));
-        return $error;
+        // The address carries only a code: the text shown is chosen here
+        $texts = [
+            'not_accepted' => 'The payment could not be started. Please try again or choose another payment method.',
+            'declined'     => 'The payment was declined. Please try again or choose another payment method.',
+            'check'        => self::TEXT_PAYMENT_TO_CHECK,
+        ];
+        $code = is_string($_GET['error'] ?? null) ? $_GET['error'] : '';
+
+        return array('title' => 'Payment error',
+            'error' => htmlspecialchars($texts[$code] ?? 'The payment was not completed. Please try again.', ENT_QUOTES, 'UTF-8'));
     }
 
     function pre_confirmation_check()
@@ -1017,8 +993,9 @@ class payneteasy extends ModulePayment {
         while ($row = tep_db_fetch_array($attempts_query)) {
             $attempts[] = (string) $row['paynet_order_id'];
         }
+        // Without a stored attempt there is nothing to ask the gateway about
         if (!$attempts) {
-            $attempts[] = '';
+            return ['status' => ''];
         }
 
         $sandbox = MODULE_PAYMENT_PAYNETEASY_SANDBOX;
@@ -1058,7 +1035,7 @@ class payneteasy extends ModulePayment {
             if (trim((string) ($response['paynet-order-id'] ?? '')) !== (string) $paynet_order_id) {
                 continue;
             }
-            if (isset($response['merchant-order-id']) && trim((string) $response['merchant-order-id']) !== (string) $order->order_id) {
+            if (trim((string) ($response['merchant-order-id'] ?? '')) !== (string) $order->order_id) {
                 continue;
             }
 
