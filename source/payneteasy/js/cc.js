@@ -1,6 +1,12 @@
 $(document).ready(function () {
     
     $('form[name="one_page_checkout"]').submit(function (e) {
+        // Only the card form of this module is checked: other payment methods and
+        // the payment form mode have no card fields
+        if (!$('input[name=payment][value="payneteasy"]').is(':checked') || $("#payneteasy-card-number").length <= 0) {
+            return true;
+        }
+
         hideErrorBoxes();
 
         var ccErrorFlag = true;
@@ -51,7 +57,6 @@ $(document).ready(function () {
         if ( $('input[name=payment][value="payneteasy"]').length <= 0 ) return;
 
         if ($('input[name=payment][value="payneteasy"]').is(':checked')){
-            console.log(payneteasy_payment_method);
             if (payneteasy_payment_method == 'Direct') {
 
                 if( $('#paynetCcBox').length > 0 ) $('#paynetCcBox').remove();
@@ -262,7 +267,7 @@ $(document).ready(function () {
             window.PaynetEasyCreateCCForm();
             try {
                 checkout_payment_changed.set('window.PaynetEasyCreateCCForm');
-            } catch (e ) {console.log(e ); }
+            } catch (e) {}
         })
     }
 
