@@ -188,10 +188,10 @@ class payneteasy extends ModulePayment {
         $years_array[] = array('','Year');
 
         for ($i = $today['year']; $i < $today['year'] + 10; $i++) {
-            $years_array[$i] = array(strftime('%Y', mktime(0, 0, 0, 1, 1, $i)),
-                                     strftime('%Y', mktime(0, 0, 0, 1, 1, $i)));
+            $years_array[$i] = array((string) $i, (string) $i);
         }
 
+        $logos = '';
         if( strstr(MODULE_PAYMENT_PAYNETEASY_ACCEPTED_CARDS,'American Express') ) {
             $amex = $this->assetUrl('lib/common/modules/orderPayment/payneteasy/images/amex.png');
             $logos .= '<img src="'.$amex.'" class="payneteasy-cc-logo" id="payneteasy-cc-amex" alt="American Express"/>';
@@ -245,52 +245,35 @@ class payneteasy extends ModulePayment {
     }
 
     public function install($platform_id) {
-        $languages_id = \common\classes\language::get_id(DEFAULT_LANGUAGE);
+        // The refund statuses are created once, each with its own id, for every language
+        foreach (['Refunded' => 5, 'Partially refunded' => 2] as $status_name => $status_group) {
+            $exists = tep_db_fetch_array(tep_db_query(
+                "SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS . " WHERE orders_status_name = '" . tep_db_input($status_name) . "' LIMIT 1"
+            ));
+            if ($exists) {
+                continue;
+            }
 
-        $get_current_status_id = tep_db_fetch_array(tep_db_query(
-            "SELECT MAX(orders_status_id) AS current_max_id FROM ".TABLE_ORDERS_STATUS." "
-        ));
-        $new_status_id = intval($get_current_status_id['current_max_id'])+1;
-
-        //check refunded order status if exist get id or insert then get id
-        $order_status_query = tep_db_query("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS . " WHERE orders_status_name = 'Refunded' AND language_id = '" . $languages_id . "'");
-        if ( tep_db_num_rows($order_status_query) <= 0 ) {
-            tep_db_query(
-                "INSERT INTO ".TABLE_ORDERS_STATUS." (orders_status_id, orders_status_groups_id, language_id, orders_status_name, 
-                orders_status_template, automated, orders_status_template_confirm, orders_status_template_sms, 
-                order_evaluation_state_id, order_evaluation_state_default, orders_status_allocate_allow, 
-                orders_status_release_deferred, orders_status_send_ga, comment_template_id, hidden) 
-                VALUES (".$new_status_id.", 5, ".$languages_id.", 'Refunded', 'Order Status Update', 0, 'Order Status Update', '', 60, 0, 1, 0, -1, 0, 0)"
-            );
+            $max = tep_db_fetch_array(tep_db_query("SELECT MAX(orders_status_id) AS current_max_id FROM " . TABLE_ORDERS_STATUS));
+            $new_status_id = (int) $max['current_max_id'] + 1;
+            $languages_query = tep_db_query("SELECT languages_id FROM " . TABLE_LANGUAGES);
+            while ($language = tep_db_fetch_array($languages_query)) {
+                tep_db_query(
+                    "INSERT INTO ".TABLE_ORDERS_STATUS." (orders_status_id, orders_status_groups_id, language_id, orders_status_name, 
+                    orders_status_template, automated, orders_status_template_confirm, orders_status_template_sms, 
+                    order_evaluation_state_id, order_evaluation_state_default, orders_status_allocate_allow, 
+                    orders_status_release_deferred, orders_status_send_ga, comment_template_id, hidden) 
+                    VALUES (" . $new_status_id . ", " . (int) $status_group . ", " . (int) $language['languages_id'] . ", '" . tep_db_input($status_name) . "', 'Order Status Update', 0, 'Order Status Update', '', 60, 0, 1, 0, -1, 0, 0)"
+                );
+            }
         }
 
-        //check partial refunded order status if exist get id or insert then get id
-        $order_status_query = tep_db_query("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS . " WHERE orders_status_name = 'Partially refunded' AND language_id = '" . $languages_id . "'");
-        if ( tep_db_num_rows($order_status_query) <= 0 ) {
-            tep_db_query(
-                "INSERT INTO ".TABLE_ORDERS_STATUS." (orders_status_id, orders_status_groups_id, language_id, orders_status_name, 
-                orders_status_template, automated, orders_status_template_confirm, orders_status_template_sms, 
-                order_evaluation_state_id, order_evaluation_state_default, orders_status_allocate_allow, 
-                orders_status_release_deferred, orders_status_send_ga, comment_template_id, hidden) 
-                VALUES (".$new_status_id.", 2, ".$languages_id.", 'Partially refunded', 'Order Status Update', 0, 'Order Status Update', '', 60, 0, 1, 0, -1, 0, 0)"
-            );
-        }
-
-        tep_db_query("CREATE TABLE `payneteasy_payments` (`paynet_order_id` bigint(20) unsigned NOT NULL, `merchant_order_id` int(11) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;");
+        // The table stays when the module is removed: a new installation uses it again
+        tep_db_query("CREATE TABLE IF NOT EXISTS `payneteasy_payments` (`paynet_order_id` bigint(20) unsigned NOT NULL, `merchant_order_id` int(11) NOT NULL, KEY `merchant_order_id` (`merchant_order_id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;");
 
         //copy ot_payneteasy.php file to orderTotal module
         if( file_exists(__DIR__."/ot_payneteasy.php") && copy(__DIR__."/ot_payneteasy.php",__DIR__."/../orderTotal/ot_payneteasy.php") ) {
             unlink(__DIR__."/ot_payneteasy.php");
-        }
-
-        //check if table already exist or create new
-        $install_query = tep_db_query("Show tables like 'payneteasy_vault'");
-        if ( tep_db_num_rows($install_query) <= 0 ) {
-
-            tep_db_query("CREATE TABLE `payneteasy_vault` (`customer_id` int(11) NOT NULL, `vault_customer_id` int(11) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;");
-
-            tep_db_query("ALTER TABLE `payneteasy_vault` ADD PRIMARY KEY (`customer_id`,`vault_customer_id`);");
-
         }
 
         parent::install($platform_id);
@@ -333,7 +316,7 @@ class payneteasy extends ModulePayment {
         $data = [
             'client_orderid' => (string)$order->order_id,
             'order_desc' => 'Order # ' . $order->order_id,
-            'amount' => $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']),
+            'amount' => $this->orderAmount($order),
             'currency' => trim($order->info['currency'])?:'',
             'address1' => $payneteasy_card_address?:$billing["street_address"],
             'city' => $billing["city"]?:$shipping["city"],
@@ -355,7 +338,8 @@ class payneteasy extends ModulePayment {
             'redirect_fail_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=error&orders_id=' . $order->order_id, 'SSL'),
 //            'redirect_url' => HTTP_SERVER.'/checkout/success?order_id='.$order->order_id,
             'redirect_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . $order->order_id, 'SSL'),
-            'server_callback_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . $order->order_id, 'SSL'),
+            // The server callback has its own mark: it gets a short answer, not a page
+            'server_callback_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&callback=1&orders_id=' . $order->order_id, 'SSL'),
         ];
 
         $payment_payneteasy_endpoint_id = MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID;
@@ -455,10 +439,14 @@ class payneteasy extends ModulePayment {
         // The gateway did not accept the sale: the order is not left as placed,
         // the customer goes back to the payment step
         if (empty($response['paynet-order-id'])) {
-            \common\helpers\Order::setStatus($order->order_id, 5, [
-                'comments' => 'PaynetEasy: the payment request was not accepted',
-                'customer_notified' => 0,
-            ]);
+            if ($this->failedStatusId() > 0) {
+                \common\helpers\Order::setStatus($order->order_id, $this->failedStatusId(), [
+                    'comments' => 'PaynetEasy: the payment request was not accepted',
+                    'customer_notified' => 0,
+                ]);
+            } else {
+                $this->addOrderNote($order->order_id, 'PaynetEasy: the payment request was not accepted');
+            }
             $this->redirectToPaymentStep('not_accepted');
         }
 
@@ -501,7 +489,8 @@ class payneteasy extends ModulePayment {
         if ($result === 'mismatch') {
             $this->redirectToPaymentStep('check');
         }
-        if (in_array($result, ['approved', 'paid', 'declined', 'error'], true)) {
+        // The cart is emptied for a paid order only: after a decline the customer pays again
+        if ($result === 'approved' || $result === 'paid') {
             $this->clearCart($order);
         }
         if ($result === 'declined' || $result === 'error') {
@@ -510,7 +499,16 @@ class payneteasy extends ModulePayment {
     }
 
     public function call_webhooks() {
-        $orderId = (string) ($_REQUEST['merchant_order'] ?? $_REQUEST['orders_id'] ?? '');
+        $orderId = $_REQUEST['merchant_order'] ?? $_REQUEST['orders_id'] ?? '';
+        $orderId = is_scalar($orderId) ? (string) $orderId : '';
+        $isCallback = (string) ($_GET['callback'] ?? '') === '1';
+
+        // A request without the signature of the gateway may ask the gateway only a few
+        // times from one address: the order numbers can not be tried one by one
+        if (!$this->isSignedCallback($orderId) && !$this->countClientRequest()) {
+            http_response_code(429);
+            $this->waitPage(ctype_digit($orderId) ? (int) $orderId : 0, 60);
+        }
 
         // Only orders sent to the gateway by this module; a callback for a payment whose
         // answer to the payment request was lost is accepted once the gateway confirms it
@@ -528,7 +526,7 @@ class payneteasy extends ModulePayment {
         } catch (\Exception $e) {
             // No answer from the gateway: the gateway repeats the notification, the customer waits
             http_response_code(503);
-            $this->waitPage($order);
+            $this->waitPage((int) $order->order_id);
         }
 
         $result = $this->applyStatus($order, $status);
@@ -543,11 +541,17 @@ class payneteasy extends ModulePayment {
             http_response_code(503);
             exit('busy');
         }
-        if ($result === 'paid' || $result === 'approved') {
-            if ($result === 'approved') {
+        // The gateway needs only the answer code
+        if ($isCallback) {
+            if ($result === 'paid' || $result === 'approved') {
                 $this->clearCart($order);
             }
-            tep_redirect(HTTP_SERVER.'/checkout/success?order_id='.$order->order_id);
+            exit('OK');
+        }
+
+        if ($result === 'paid' || $result === 'approved') {
+            $this->clearCart($order);
+            tep_redirect(tep_href_link('checkout/success', 'order_id=' . (int) $order->order_id, 'SSL'));
         }
         if ($result === 'mismatch') {
             echo '<div class="error" style="text-align: center;width: 100%;">';
@@ -560,10 +564,9 @@ class payneteasy extends ModulePayment {
             echo htmlspecialchars($status['error-message'] ?? '', ENT_QUOTES, 'UTF-8');
             echo '<p><a class="btn-1 btn-buy" href="'.HTTP_SERVER.'">Return on homepage</a></p>';
             echo '</div>';
-            $this->clearCart($order);
         } else {
             // Not final yet: the customer waits, the page asks again
-            $this->waitPage($order);
+            $this->waitPage((int) $order->order_id);
         }
     }
 
@@ -602,17 +605,24 @@ class payneteasy extends ModulePayment {
      */
     private function resultUrl($order)
     {
-        return tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . (int) $order->order_id, 'SSL');
+        return $this->resultUrlFor((int) $order->order_id);
+    }
+
+    private function resultUrlFor($orderId)
+    {
+        return tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . (int) $orderId, 'SSL');
     }
 
     /**
-     * A page that asks again in a few seconds; the gateway only needs the answer code
+     * A page that asks again in a few seconds; the gateway only needs the answer code.
+     * Every 10 seconds at most: the requests of one address to this page are limited.
      */
-    private function waitPage($order)
+    private function waitPage($orderId, $seconds = 10)
     {
         header('Cache-Control: no-store');
+        $refresh = $orderId > 0 ? (int) $seconds . ';url=' . htmlspecialchars($this->resultUrlFor($orderId), ENT_QUOTES, 'UTF-8') : (string) (int) $seconds;
         echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex">'
-            . '<meta http-equiv="refresh" content="5;url=' . htmlspecialchars($this->resultUrl($order), ENT_QUOTES, 'UTF-8') . '"></head>'
+            . '<meta http-equiv="refresh" content="' . $refresh . '"></head>'
             . '<body><div style="text-align: center;width: 100%;"><p>The payment is being processed. This page will refresh in a few seconds; please do not pay again.</p></div></body></html>';
         exit;
     }
@@ -722,10 +732,14 @@ class payneteasy extends ModulePayment {
             }
 
             $approved = $state === 'approved';
-            $this->savePayment($order, $status, $approved);
+            if (!$this->savePayment($order, $status, $approved)) {
+                // Nothing recorded: the gateway repeats the notification
+                return 'busy';
+            }
 
-            if ($this->mayChangeOrderStatus($order->order_id)) {
-                \common\helpers\Order::setStatus($order->order_id, $approved ? 100006 : 5, [
+            $newStatus = $approved ? $this->paidStatusId() : $this->failedStatusId();
+            if ($newStatus > 0 && $this->mayChangeOrderStatus($order->order_id)) {
+                \common\helpers\Order::setStatus($order->order_id, $newStatus, [
                     'comments' => '',
                     'customer_notified' => 0,
                 ]);
@@ -753,7 +767,7 @@ class payneteasy extends ModulePayment {
             return false;
         }
 
-        $waiting = [5, (int) (defined('DEFAULT_ORDERS_STATUS_ID') ? DEFAULT_ORDERS_STATUS_ID : 1)];
+        $waiting = [$this->failedStatusId(), (int) (defined('DEFAULT_ORDERS_STATUS_ID') ? DEFAULT_ORDERS_STATUS_ID : 1)];
         if ((int) $this->order_status > 0) {
             $waiting[] = (int) $this->order_status;
         }
@@ -774,7 +788,7 @@ class payneteasy extends ModulePayment {
         $orderPayment->orders_payment_order_id = $order->order_id;
         $orderPayment->orders_payment_is_credit = 0;
         $orderPayment->orders_payment_status = $approved ? \common\helpers\OrderPayment::OPYS_SUCCESSFUL : \common\helpers\OrderPayment::OPYS_CANCELLED;
-        $orderPayment->orders_payment_amount = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
+        $orderPayment->orders_payment_amount = $this->orderAmount($order);
         $orderPayment->orders_payment_currency = trim($order->info['currency']);
         $orderPayment->orders_payment_currency_rate = (float) $order->info['currency_value'];
         $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($order));
@@ -782,7 +796,92 @@ class payneteasy extends ModulePayment {
         $orderPayment->orders_payment_transaction_commentary = '';
         $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
         $orderPayment->orders_payment_transaction_full = json_encode($status);
-        $orderPayment->save();
+
+        return (bool) $orderPayment->save();
+    }
+
+    /**
+     * Status of a paid order: the setting, or 100006 of earlier versions; 0 when the
+     * status does not exist in the shop (the order status is not changed then)
+     */
+    private function paidStatusId()
+    {
+        return $this->existingStatusId(defined('MODULE_PAYMENT_PAYNETEASY_PAID_STATUS_ID') ? (int) MODULE_PAYMENT_PAYNETEASY_PAID_STATUS_ID : 0, 100006);
+    }
+
+    /**
+     * Status of an order whose payment failed: the setting, or 5 of earlier versions
+     */
+    private function failedStatusId()
+    {
+        return $this->existingStatusId(defined('MODULE_PAYMENT_PAYNETEASY_FAILED_STATUS_ID') ? (int) MODULE_PAYMENT_PAYNETEASY_FAILED_STATUS_ID : 0, 5);
+    }
+
+    private function existingStatusId($configured, $default)
+    {
+        static $known = [];
+        $id = $configured > 0 ? $configured : $default;
+        if (!isset($known[$id])) {
+            $known[$id] = (bool) tep_db_fetch_array(tep_db_query(
+                "SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS . " WHERE orders_status_id = '" . (int) $id . "' LIMIT 1"
+            ));
+        }
+
+        return $known[$id] ? $id : 0;
+    }
+
+    /**
+     * True for a request with a valid signature of the gateway for the order
+     */
+    private function isSignedCallback($orderId)
+    {
+        $field = function ($name) {
+            return isset($_REQUEST[$name]) && is_scalar($_REQUEST[$name]) ? trim((string) $_REQUEST[$name]) : '';
+        };
+        $key = trim((string) MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY);
+
+        return $key !== '' && $orderId !== '' && $field('status') !== ''
+            && $field('client_orderid') === $orderId
+            && preg_match('/^\d{1,20}$/', $field('orderid'))
+            && hash_equals(sha1($field('status') . $field('orderid') . $field('client_orderid') . $key), strtolower($field('control')));
+    }
+
+    /**
+     * Counts a request that may ask the gateway, per client address: false when the
+     * address has made 60 such requests in 10 minutes
+     */
+    private function countClientRequest()
+    {
+        $dir = rtrim(sys_get_temp_dir(), '/') . '/payneteasy_limit';
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return true;
+        }
+
+        $file = $dir . '/' . hash('sha256', 'osc4|' . (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        $handle = @fopen($file, 'c+');
+        if (!$handle) {
+            return true;
+        }
+
+        try {
+            flock($handle, LOCK_EX);
+            $now = time();
+            $hits = array_filter(array_map('intval', explode(',', (string) stream_get_contents($handle))), function ($t) use ($now) {
+                return $t > $now - 600;
+            });
+            if (count($hits) >= 60) {
+                return false;
+            }
+            $hits[] = $now;
+            ftruncate($handle, 0);
+            rewind($handle);
+            fwrite($handle, implode(',', $hits));
+
+            return true;
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
     }
 
     private function clearCart($order)
@@ -812,7 +911,7 @@ class payneteasy extends ModulePayment {
         }
 
         // _start_transaction() sends this amount and currency
-        $expected = $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency']);
+        $expected = $this->orderAmount($order);
 
         return strcasecmp($currency, trim((string) $order->info['currency'])) === 0
             && (int) round((float) $amount * 100) === (int) round((float) $expected * 100);
@@ -886,6 +985,18 @@ class payneteasy extends ModulePayment {
 
             // The session keeps the card data only encrypted with the application key
             $this->manager->set('payneteasy-card', base64_encode(\Yii::$app->security->encryptByKey($card, $this->cardDataKey())));
+
+            // The fields are not left in the request: the checkout keeps posted fields in the session
+            $cardFields = ['payneteasy-card-number', 'payneteasy-card-expiry-month', 'payneteasy-card-expiry-year',
+                           'payneteasy-card-name', 'payneteasy-card-cvv'];
+            foreach ($cardFields as $field) {
+                unset($_POST[$field], $_REQUEST[$field]);
+            }
+            $request = \Yii::$app->request;
+            if (method_exists($request, 'setBodyParams') && is_array($request->getBodyParams())) {
+                $request->setBodyParams(array_diff_key($request->getBodyParams(), array_flip($cardFields)));
+            }
+            $this->forgetCardData(false);
         }
 
         $this->manager->set('payneteasy-card-address', $_POST['payneteasy-card-address'] ?? '');
@@ -953,7 +1064,7 @@ class payneteasy extends ModulePayment {
     /**
      * Removes the card data from the session (including the fields of earlier versions).
      */
-    private function forgetCardData()
+    private function forgetCardData($withCard = true)
     {
         if (!$this->manager) {
             return;
@@ -963,7 +1074,7 @@ class payneteasy extends ModulePayment {
                    'payneteasy-card-name', 'payneteasy-card-cvv'];
 
         // The checkout also copies every posted field as one_page_checkout_<field>
-        $keys = ['payneteasy-card'];
+        $keys = $withCard ? ['payneteasy-card'] : [];
         foreach ($fields as $field) {
             $keys[] = $field;
             $keys[] = 'one_page_checkout_' . $field;
@@ -982,12 +1093,22 @@ class payneteasy extends ModulePayment {
             $currency_code = DEFAULT_CURRENCY;
         }
 
-        if (!isset($currency_value) || !is_numeric($currency_value)) {
-            $currencies = \Yii::$container->get('currencies');
+        $currencies = \Yii::$container->get('currencies');
+        if (!isset($currency_value) || !is_numeric($currency_value) || (float) $currency_value <= 0) {
             $currency_value = $currencies->currencies[$currency_code]['value'];
         }
+        $decimals = (int) ($currencies->currencies[$currency_code]['decimal_places'] ?? 2);
 
-        return number_format(self::round($total * $currency_value, $currencies->currencies[$currency_code]['decimal_places']), $currencies->currencies[$currency_code]['decimal_places'], '.', '');
+        return number_format(self::round($total * $currency_value, $decimals), $decimals, '.', '');
+    }
+
+    /**
+     * The order total in the order currency, at the rate the order was placed with:
+     * a later change of the rate does not change the amount of the order
+     */
+    private function orderAmount($order)
+    {
+        return $this->formatCurrencyRaw($order->info['total_inc_tax'], $order->info['currency'], $order->info['currency_value'] ?? null);
     }
 	
 
@@ -1080,6 +1201,22 @@ class payneteasy extends ModulePayment {
                 'title' => 'Set Order Status',
                 'value' => '0',
                 'description' => 'Set the status of orders made with this payment module to this value.',
+                'sort_order' => '13',
+                'set_function' => 'tep_cfg_pull_down_order_statuses(',
+                'use_function' => '\\common\\helpers\\Order::get_order_status_name',
+            ),
+            'MODULE_PAYMENT_PAYNETEASY_PAID_STATUS_ID' => array(
+                'title' => 'Paid Order Status',
+                'value' => '100006',
+                'description' => 'Status of an order whose payment was approved.',
+                'sort_order' => '13',
+                'set_function' => 'tep_cfg_pull_down_order_statuses(',
+                'use_function' => '\\common\\helpers\\Order::get_order_status_name',
+            ),
+            'MODULE_PAYMENT_PAYNETEASY_FAILED_STATUS_ID' => array(
+                'title' => 'Failed Payment Order Status',
+                'value' => '5',
+                'description' => 'Status of an order whose payment was declined or failed.',
                 'sort_order' => '13',
                 'set_function' => 'tep_cfg_pull_down_order_statuses(',
                 'use_function' => '\\common\\helpers\\Order::get_order_status_name',
@@ -1194,6 +1331,10 @@ class payneteasy extends ModulePayment {
         if ($column && stripos($column['Type'], 'bigint') !== 0) {
             tep_db_query("ALTER TABLE `payneteasy_payments` MODIFY `paynet_order_id` bigint(20) unsigned NOT NULL");
         }
+        // The attempts are looked up by the order
+        if (!tep_db_fetch_array(tep_db_query("SHOW INDEX FROM `payneteasy_payments` WHERE Column_name = 'merchant_order_id'"))) {
+            tep_db_query("ALTER TABLE `payneteasy_payments` ADD KEY `merchant_order_id` (`merchant_order_id`)");
+        }
     }
 
     private function signStatusRequest($requestFields, $login, $merchantControl)
@@ -1211,7 +1352,8 @@ class payneteasy extends ModulePayment {
         $base = '';
         $base .= $endpointId;
         $base .= $data['client_orderid'];
-        $base .= $data['amount'] * 100;
+        // An integer: a float product like 19.99 * 100 may print as 1998.9999999999998
+        $base .= (int) round((float) $data['amount'] * 100);
         $base .= $data['email'];
 
         return $this->signString($base, $merchantControl);

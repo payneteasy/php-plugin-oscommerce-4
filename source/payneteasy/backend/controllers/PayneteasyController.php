@@ -54,8 +54,8 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             $currency_code = DEFAULT_CURRENCY;
         }
 
+        $currencies = \Yii::$container->get('currencies');
         if (!isset($currency_value) || !is_numeric($currency_value)) {
-            $currencies = \Yii::$container->get('currencies');
             $currency_value = $currencies->currencies[$currency_code]['value'];
         }
 
@@ -72,7 +72,8 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         if ($paymentRecord instanceof \common\models\OrdersPayment
             && (string) $paymentRecord["orders_payment_module"] === 'payneteasy'
             && (int) $paymentRecord["orders_payment_is_credit"] === 0
-            && (int) $paymentRecord["orders_payment_id_parent"] === 0) {
+            && (int) $paymentRecord["orders_payment_id_parent"] === 0
+            && (int) $paymentRecord["orders_payment_status"] === \common\helpers\OrderPayment::OPYS_SUCCESSFUL) {
             $orderPaymentAmountAvailable = \common\helpers\OrderPayment::getAmountAvailable($paymentRecord);
             $result = array(
                 'amount' => sprintf("%1.2f",$orderPaymentAmountAvailable),
@@ -118,13 +119,24 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         $order_id      = 0;
         $order_currency = '';
         $partialRefund = false;
-        $opyID = $post['opyID'];
+        $opyID = (int) $post['opyID'];
+
+        // One refund of a payment at a time: a second request (another tab, a repeated
+        // request) waits and then sees the amount left after the first refund.
+        // The lock is released when the request ends.
+        $locked = tep_db_fetch_array(tep_db_query("SELECT GET_LOCK('payneteasy_refund_" . $opyID . "', 30) AS l"));
+        if ((string) ($locked['l'] ?? '') !== '1') {
+            $this->showError('Another refund of this payment is being made. Please try again in a minute.');
+        }
+
         $paymentRecord = \common\helpers\OrderPayment::getRecord($opyID);
-        // Only a payment record of this module, not a refund record or a record of another module
+        // Only a successful payment record of this module, not a refund record, a declined
+        // attempt or a record of another module
         if ($paymentRecord instanceof \common\models\OrdersPayment
             && (string) $paymentRecord["orders_payment_module"] === 'payneteasy'
             && (int) $paymentRecord["orders_payment_is_credit"] === 0
-            && (int) $paymentRecord["orders_payment_id_parent"] === 0) {
+            && (int) $paymentRecord["orders_payment_id_parent"] === 0
+            && (int) $paymentRecord["orders_payment_status"] === \common\helpers\OrderPayment::OPYS_SUCCESSFUL) {
             $order_id       = $paymentRecord["orders_payment_order_id"];
             $order_currency = $paymentRecord["orders_payment_currency"];
             $currency_value = $paymentRecord["orders_payment_currency_rate"];
@@ -221,6 +233,10 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         if (in_array(trim((string)($response['type'] ?? '')), ['error', 'validation-error'], true) || trim((string)($response['status'] ?? '')) === 'error') {
             $this->showError($response['error-message'] ?? 'PaynetEasy refused the refund.');
         }
+        // Only an answer that accepted this refund request (it has a serial number)
+        if (trim((string)($response['type'] ?? '')) !== 'async-response' || trim((string)($response['serial-number'] ?? '')) === '') {
+            $this->showError('PaynetEasy did not accept the refund. Check the payment in the PaynetEasy account.');
+        }
 
         // The refund is processed asynchronously: wait briefly for the final answer.
         // The status is asked for this refund request (by its serial number): without it
@@ -312,27 +328,28 @@ class PayneteasyController extends \backend\controllers\Sceleton {
 
                 $updated = $orderInstance->updatePaidTotals();
 
-                if( !$partialRefund ) {
+                // The order status changes only when the gateway confirmed the refund
+                if( $refundConfirmed && !$partialRefund ) {
 
                     //check refunded order status if exist get id or insert then get id
                     $order_status_query = tep_db_query("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS . " WHERE orders_status_name = 'Refunded' AND language_id = '" . $languages_id . "'");
                     if ( tep_db_num_rows($order_status_query) > 0 ) {
                         $order_status = tep_db_fetch_array($order_status_query);
                         \common\helpers\Order::setStatus($order_id, (int)$order_status['orders_status_id'], [
-                            'customer_notifsssied' => 1,
+                            'customer_notified' => 1,
                         ]);
                     }
 
                 }
 
-                if( $partialRefund ) {
+                if( $refundConfirmed && $partialRefund ) {
 
                     //check partial refunded order status if exist get id or insert then get id
                     $order_status_query = tep_db_query("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS . " WHERE orders_status_name = 'Partially refunded' AND language_id = '" . $languages_id . "'");
                     if ( tep_db_num_rows($order_status_query) > 0 ) {
                         $order_status = tep_db_fetch_array($order_status_query);
                         \common\helpers\Order::setStatus($order_id, (int)$order_status['orders_status_id'], [
-                            'customer_notifsssied' => 1,
+                            'customer_notified' => 1,
                         ]);
                     }
 
@@ -341,7 +358,7 @@ class PayneteasyController extends \backend\controllers\Sceleton {
                 if ($refundConfirmed) {
                     $message = '<h2>Success!</h2><p>The refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' has been confirmed by PaynetEasy.</p>';
                 } else {
-                    $message = '<h2>Warning!</h2><p>PaynetEasy accepted the refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' but has not confirmed it yet. The refund is recorded. Check its final status in the PaynetEasy account before refunding again.</p>';
+                    $message = '<h2>Warning!</h2><p>PaynetEasy accepted the refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' but has not confirmed it yet. The refund is recorded, the order status is not changed. Check its final status in the PaynetEasy account before refunding again.</p>';
                 }
                 echo json_encode(array(
                     'message' => $message,
@@ -385,7 +402,7 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         $base = '';
         $base .= $endpointId;
         $base .= $requestFields['client_orderid'];
-        $base .= $requestFields['amount'] * 100;
+        $base .= (int) round((float) $requestFields['amount'] * 100);
         $base .= $requestFields['email'];
 
         return $this->signString($base, $merchantControl);
