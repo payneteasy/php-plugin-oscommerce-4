@@ -11,6 +11,7 @@ use common\classes\modules\ModulePayment;
 use common\classes\modules\ModuleStatus;
 use common\classes\modules\ModuleSortOrder;
 use common\modules\orderPayment\payneteasy\api\PaynetApi;
+use common\modules\orderPayment\payneteasy\api\PaynetRequestException;
 
 /**
  * class declaration
@@ -429,7 +430,15 @@ class payneteasy extends ModulePayment {
 
         try {
             $response = $this->_start_transaction($order);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            // The details stay in the log, not in the order note
+            \Yii::error('PaynetEasy sale failed: ' . get_class($e) . ' ' . $e->getCode() . ' ' . $e->getMessage() . '; order ' . (int) $order->order_id, 'payneteasy');
+            if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
+                || ($e instanceof PaynetRequestException && !$e->isRequestSent())) {
+                // The payment form request creates no payment, or the request did not reach
+                // the gateway: the customer can pay again
+                $this->markNotAccepted($order);
+            }
             // No answer to the payment request: the gateway may have accepted it.
             // The order keeps its status, the gateway callback records the result.
             $this->addOrderNote($order->order_id, 'PaynetEasy: no answer from the gateway to the payment request. Check the payment in the PaynetEasy account before taking another one.');
@@ -439,15 +448,14 @@ class payneteasy extends ModulePayment {
         // The gateway did not accept the sale: the order is not left as placed,
         // the customer goes back to the payment step
         if (empty($response['paynet-order-id'])) {
-            if ($this->failedStatusId() > 0) {
-                \common\helpers\Order::setStatus($order->order_id, $this->failedStatusId(), [
-                    'comments' => 'PaynetEasy: the payment request was not accepted',
-                    'customer_notified' => 0,
-                ]);
-            } else {
-                $this->addOrderNote($order->order_id, 'PaynetEasy: the payment request was not accepted');
+            // A clear refusal (or a payment form without a payment): the customer can pay again.
+            // Any other answer without an id is not clear: the sale may have been made.
+            if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
+                || in_array((string) ($response['type'] ?? ''), ['validation-error', 'error'], true)) {
+                $this->markNotAccepted($order);
             }
-            $this->redirectToPaymentStep('not_accepted');
+            $this->addOrderNote($order->order_id, 'PaynetEasy: the answer to the payment request is not clear. Check the payment in the PaynetEasy account before taking another one.');
+            $this->redirectToPaymentStep('unknown');
         }
 
         $status = $this->safePaymentStatus($order);
@@ -498,6 +506,22 @@ class payneteasy extends ModulePayment {
         }
     }
 
+    /**
+     * The sale was not accepted: the order is not left as placed, the customer goes back to the payment step
+     */
+    private function markNotAccepted($order)
+    {
+        if ($this->failedStatusId() > 0) {
+            \common\helpers\Order::setStatus($order->order_id, $this->failedStatusId(), [
+                'comments' => 'PaynetEasy: the payment request was not accepted',
+                'customer_notified' => 0,
+            ]);
+        } else {
+            $this->addOrderNote($order->order_id, 'PaynetEasy: the payment request was not accepted');
+        }
+        $this->redirectToPaymentStep('not_accepted');
+    }
+
     public function call_webhooks() {
         $orderId = $_REQUEST['merchant_order'] ?? $_REQUEST['orders_id'] ?? '';
         $orderId = is_scalar($orderId) ? (string) $orderId : '';
@@ -512,9 +536,21 @@ class payneteasy extends ModulePayment {
 
         // Only orders sent to the gateway by this module; a callback for a payment whose
         // answer to the payment request was lost is accepted once the gateway confirms it
-        if (!ctype_digit($orderId) || (!tep_db_fetch_array(tep_db_query(
+        // (also for a newer attempt of the order whose answer was lost, when the notification is signed)
+        $known = ctype_digit($orderId) ? tep_db_fetch_array(tep_db_query(
             "SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = " . (int) $orderId
-        )) && !$this->adoptCallbackPayment((int) $orderId))) {
+        )) : false;
+        if ($known && $this->isSignedCallback($orderId)) {
+            $notified_id = (string) ($_REQUEST['orderid'] ?? '');
+            $stored = tep_db_fetch_array(tep_db_query(
+                "SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = " . (int) $orderId
+                . " AND paynet_order_id = " . (int) $notified_id . " LIMIT 1"
+            ));
+            if (!$stored) {
+                $this->adoptCallbackPayment((int) $orderId);
+            }
+        }
+        if (!ctype_digit($orderId) || (!$known && !$this->adoptCallbackPayment((int) $orderId))) {
             http_response_code(400);
             exit('error');
         }
@@ -523,9 +559,12 @@ class payneteasy extends ModulePayment {
 
         try {
             $status = $this->getPaymentStatus($order);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            \Yii::error('PaynetEasy status failed: ' . get_class($e) . ' ' . $e->getCode() . ' ' . $e->getMessage() . '; order ' . (int) $order->order_id, 'payneteasy');
             // No answer from the gateway: the gateway repeats the notification, the customer waits
-            http_response_code(503);
+            if ($isCallback) {
+                http_response_code(503);
+            }
             $this->waitPage((int) $order->order_id);
         }
 
@@ -537,20 +576,28 @@ class payneteasy extends ModulePayment {
         }
 
         if ($result === 'busy') {
-            // The other request records the result; the gateway repeats the notification
+            // The other request records the result; the gateway repeats the notification,
+            // the customer waits
+            if (!$isCallback) {
+                $this->waitPage((int) $order->order_id);
+            }
             http_response_code(503);
             exit('busy');
         }
         // The gateway needs only the answer code
         if ($isCallback) {
-            if ($result === 'paid' || $result === 'approved') {
+            // The cart is emptied when the payment is recorded
+            if ($result === 'approved') {
                 $this->clearCart($order);
             }
             exit('OK');
         }
 
         if ($result === 'paid' || $result === 'approved') {
-            $this->clearCart($order);
+            // An order recorded before: only its customer's session empties the cart
+            if ($result === 'approved' || $this->isOrderOfSession($order)) {
+                $this->clearCart($order);
+            }
             tep_redirect(tep_href_link('checkout/success', 'order_id=' . (int) $order->order_id, 'SSL'));
         }
         if ($result === 'mismatch') {
@@ -560,8 +607,7 @@ class payneteasy extends ModulePayment {
             echo '</div>';
         } elseif ($result === 'error' || $result === 'declined') {
             echo '<div class="' . ($result === 'error' ? 'error' : 'declined') . '" style="text-align: center;width: 100%;">';
-            echo '<p>' . ($result === 'error' ? 'Error:' : 'Your payment was declined') . '</p>';
-            echo htmlspecialchars($status['error-message'] ?? '', ENT_QUOTES, 'UTF-8');
+            echo '<p>' . ($result === 'error' ? 'The payment was not completed.' : 'Your payment was declined.') . '</p>';
             echo '<p><a class="btn-1 btn-buy" href="'.HTTP_SERVER.'">Return on homepage</a></p>';
             echo '</div>';
         } else {
@@ -577,7 +623,7 @@ class payneteasy extends ModulePayment {
     {
         try {
             return $this->getPaymentStatus($order);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             return ['status' => ''];
         }
     }
@@ -664,7 +710,7 @@ class payneteasy extends ModulePayment {
 
         try {
             $response = $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             return false;
         }
 
@@ -676,7 +722,11 @@ class payneteasy extends ModulePayment {
         }
 
         $this->ensurePaymentsTable();
-        tep_db_query("INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) VALUES (" . $paynetId . ", " . (int) $orderId . ")");
+        // Two requests with the same id (notification and return) store one row
+        tep_db_query(
+            "INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) SELECT " . $paynetId . ", " . (int) $orderId
+            . " FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM payneteasy_payments WHERE paynet_order_id = " . $paynetId . " AND merchant_order_id = " . (int) $orderId . ")"
+        );
 
         return true;
     }
@@ -852,12 +902,19 @@ class payneteasy extends ModulePayment {
      */
     private function countClientRequest()
     {
-        $dir = rtrim(sys_get_temp_dir(), '/') . '/payneteasy_limit';
+        $dir = rtrim(sys_get_temp_dir(), '/') . '/payneteasy_limit_' . (function_exists('posix_geteuid') ? posix_geteuid() : 'u');
         if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return true;
+        }
+        // A directory of another user or a link in the shared temporary folder is not used
+        if (is_link($dir) || (function_exists('posix_geteuid') && @fileowner($dir) !== posix_geteuid())) {
             return true;
         }
 
         $file = $dir . '/' . hash('sha256', 'osc4|' . (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        if (is_link($file)) {
+            return true;
+        }
         $handle = @fopen($file, 'c+');
         if (!$handle) {
             return true;
@@ -884,8 +941,27 @@ class payneteasy extends ModulePayment {
         }
     }
 
+    /**
+     * True when the customer of the order is the customer of this session
+     */
+    private function isOrderOfSession($order)
+    {
+        $session_customer = 0;
+        if (!\Yii::$app->user->isGuest) {
+            $session_customer = (int) \Yii::$app->user->getId();
+        }
+        if ($session_customer <= 0) {
+            $session_customer = (int) ($_SESSION['customer_id'] ?? 0);
+        }
+
+        return $session_customer > 0 && $session_customer === (int) $order->customer['id'];
+    }
+
     private function clearCart($order)
     {
+        if ((int) $order->customer['id'] <= 0) {
+            return;
+        }
         tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
         tep_db_query("DELETE FROM " . TABLE_CUSTOMERS_BASKET_ATTRIBUTES . " WHERE customers_id = '" . (int) $order->customer['id'] . "'");
     }

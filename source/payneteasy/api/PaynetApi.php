@@ -1,6 +1,25 @@
 <?php
 namespace common\modules\orderPayment\payneteasy\api;
 
+/**
+ * A failed request to the gateway; isRequestSent() tells whether the request could have reached it
+ */
+class PaynetRequestException extends \Exception
+{
+    private $requestSent;
+
+    public function __construct($message, $code = 0, $requestSent = true)
+    {
+        parent::__construct($message, $code);
+        $this->requestSent = (bool) $requestSent;
+    }
+
+    public function isRequestSent()
+    {
+        return $this->requestSent;
+    }
+}
+
 class PaynetApi
 {
     protected $url = 'paynet/api/v2/';
@@ -47,6 +66,9 @@ class PaynetApi
     protected function curlRequestHandler($action, $data, $method, $integration_method, $type, $action_url)
     {
         $curl = curl_init($action_url.$this->url.$action);
+        if ($curl === false) {
+            throw new PaynetRequestException('Cannot start the request', 0, false);
+        }
 
         curl_setopt_array($curl, array
         (
@@ -65,27 +87,41 @@ class PaynetApi
 
         $response = curl_exec($curl);
 
+        $error_message = '';
+        $error_code = 0;
+        $http_code = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
+        // Whether the request could have reached the gateway: the connection was set up
+        // (TLS finished) or request bytes were sent. A refusal by the gateway or a
+        // permanent redirect (the sale API was not reached) means that it was not accepted.
+        $sent = curl_getinfo($curl, CURLINFO_APPCONNECT_TIME) > 0 || curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
+
         if(curl_errno($curl))
         {
             $error_message  = 'Error occurred: ' . curl_error($curl);
             $error_code     = curl_errno($curl);
         }
-        elseif(curl_getinfo($curl, CURLINFO_HTTP_CODE) != 200)
+        elseif($http_code != 200)
         {
-            $error_code     = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+            $error_code     = $http_code;
             $error_message  = "Error occurred. HTTP code: '{$error_code}'";
+            if (in_array($http_code, [301, 307, 308, 400, 401, 403, 404, 405, 411, 413, 414, 429], true)) {
+                $sent = false;
+            }
         }
 
-        curl_close($curl);
+        // curl_close() does nothing since PHP 8.0 and is deprecated since 8.5
+        if (PHP_VERSION_ID < 80000) {
+            curl_close($curl);
+        }
 
         if (!empty($error_message))
         {
-            throw new \Exception($error_message, $error_code);
+            throw new PaynetRequestException($error_message, $error_code, $sent);
         }
 
         if(empty($response))
         {
-            throw new \Exception('Host response is empty');
+            throw new PaynetRequestException('Host response is empty', 0, $sent);
         }
 
         $responseFields = array();
