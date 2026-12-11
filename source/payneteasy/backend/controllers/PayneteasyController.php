@@ -47,21 +47,6 @@ class PayneteasyController extends \backend\controllers\Sceleton {
 
     }
     
-    function formatCurrencyRaw($total, $currency_code = null, $currency_value = null)
-    {
-
-        if (!isset($currency_code)) {
-            $currency_code = DEFAULT_CURRENCY;
-        }
-
-        $currencies = \Yii::$container->get('currencies');
-        if (!isset($currency_value) || !is_numeric($currency_value)) {
-            $currency_value = $currencies->currencies[$currency_code]['value'];
-        }
-
-        return number_format(self::round($total * $currency_value, $currencies->currencies[$currency_code]['decimal_places']), $currencies->currencies[$currency_code]['decimal_places'], '.', '');
-    }
-
     public function actionBalancePayment()
     {
         if( \Yii::$app->request->isPost === FALSE ) return;
