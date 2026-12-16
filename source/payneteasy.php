@@ -24,6 +24,11 @@ class payneteasy extends ModulePayment {
     var $code, $title, $description, $enabled, $order_id;
 
     /**
+     * True when the status request about a notified payment failed (nothing is known yet)
+     */
+    private $adoptRequestFailed = false;
+
+    /**
      * default values for translation
      */
     const TEXT_PAYMENT_TO_CHECK = 'The payment has to be checked by the shop. Please contact us.';
@@ -549,8 +554,22 @@ class payneteasy extends ModulePayment {
             if (!$stored) {
                 $this->adoptCallbackPayment((int) $orderId);
             }
+            // The notified payment could not be checked now: the stored attempts do not decide
+            // about it, the gateway sends the notification again
+            if ($isCallback && $this->adoptRequestFailed) {
+                http_response_code(503);
+                header('Retry-After: 60');
+                exit('retry');
+            }
         }
         if (!ctype_digit($orderId) || (!$known && !$this->adoptCallbackPayment((int) $orderId))) {
+            // The gateway could not be asked about the notified payment: it is not refused,
+            // the gateway sends the notification again
+            if ($isCallback && $this->adoptRequestFailed) {
+                http_response_code(503);
+                header('Retry-After: 60');
+                exit('retry');
+            }
             http_response_code(400);
             exit('error');
         }
@@ -564,6 +583,8 @@ class payneteasy extends ModulePayment {
             // No answer from the gateway: the gateway repeats the notification, the customer waits
             if ($isCallback) {
                 http_response_code(503);
+                header('Retry-After: 60');
+                exit('retry');
             }
             $this->waitPage((int) $order->order_id);
         }
@@ -584,8 +605,15 @@ class payneteasy extends ModulePayment {
             http_response_code(503);
             exit('busy');
         }
-        // The gateway needs only the answer code
+        // The gateway needs only the answer code: it stops sending the notification after
+        // HTTP 200, so 200 only for a final result; a status that is not final yet is
+        // answered so that the gateway sends the notification again
         if ($isCallback) {
+            if (!in_array($result, ['paid', 'approved', 'declined', 'error', 'mismatch'], true)) {
+                http_response_code(503);
+                header('Retry-After: 60');
+                exit('retry');
+            }
             // The cart is emptied when the payment is recorded
             if ($result === 'approved') {
                 $this->clearCart($order);
@@ -711,6 +739,10 @@ class payneteasy extends ModulePayment {
         try {
             $response = $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
         } catch (\Throwable $e) {
+            // Nothing is known about the payment now: a notification is answered so that
+            // the gateway sends it again
+            $this->adoptRequestFailed = true;
+            \Yii::error('PaynetEasy status for a notified payment failed: ' . get_class($e) . ' ' . $e->getMessage() . '; order ' . (int) $orderId, 'payneteasy');
             return false;
         }
 
@@ -718,6 +750,11 @@ class payneteasy extends ModulePayment {
         if (trim((string) ($response['paynet-order-id'] ?? '')) !== $paynetId
             || trim((string) ($response['merchant-order-id'] ?? '')) !== (string) $orderId
             || trim((string) ($response['status'] ?? '')) === '') {
+            // A notification signed by the gateway names a payment of this order: an answer
+            // that does not confirm it yet (an error answer) is not a refusal, it comes again
+            if ($this->isSignedCallback((string) $orderId)) {
+                $this->adoptRequestFailed = true;
+            }
             return false;
         }
 
