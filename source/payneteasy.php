@@ -432,14 +432,22 @@ class payneteasy extends ModulePayment {
     function after_process()
     {
         $order = $this->manager->getOrderInstance();
+        $since = time();
+        // The attempts of the order known before this sale: none of them is the sale sent now
+        $before = [];
+        $rows = tep_db_query("SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = " . (int) $order->order_id);
+        while ($row = tep_db_fetch_array($rows)) {
+            $before[] = (string) $row['paynet_order_id'];
+        }
 
         try {
             $response = $this->_start_transaction($order);
         } catch (\Throwable $e) {
             // The details stay in the log, not in the order note
             \Yii::error('PaynetEasy sale failed: ' . get_class($e) . ' ' . $e->getCode() . ' ' . $e->getMessage() . '; order ' . (int) $order->order_id, 'payneteasy');
-            if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
-                || ($e instanceof PaynetRequestException && !$e->isRequestSent())) {
+            $accepted = !(MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
+                || ($e instanceof PaynetRequestException && !$e->isRequestSent()));
+            if (!$accepted) {
                 // The payment form request creates no payment, or the request did not reach
                 // the gateway: the customer can pay again
                 $this->markNotAccepted($order);
@@ -447,7 +455,13 @@ class payneteasy extends ModulePayment {
             // No answer to the payment request: the gateway may have accepted it.
             // The order keeps its status, the gateway callback records the result.
             $this->addOrderNote($order->order_id, 'PaynetEasy: no answer from the gateway to the payment request. Check the payment in the PaynetEasy account before taking another one.');
-            $this->redirectToPaymentStep('unknown');
+            // The gateway may already have the card sale: found by the order number, it is
+            // handled below like the answer to the sale (3-D Secure, the result)
+            $found = $accepted ? $this->lookupLostSale($order, $since, $before) : '';
+            if ($found === '') {
+                $this->redirectToPaymentStep('unknown');
+            }
+            $response = ['paynet-order-id' => $found];
         }
 
         // The gateway did not accept the sale: the order is not left as placed,
@@ -455,12 +469,17 @@ class payneteasy extends ModulePayment {
         if (empty($response['paynet-order-id'])) {
             // A clear refusal (or a payment form without a payment): the customer can pay again.
             // Any other answer without an id is not clear: the sale may have been made.
-            if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
-                || in_array((string) ($response['type'] ?? ''), ['validation-error', 'error'], true)) {
+            $refused = MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
+                || in_array((string) ($response['type'] ?? ''), ['validation-error', 'error'], true);
+            if ($refused) {
                 $this->markNotAccepted($order);
             }
             $this->addOrderNote($order->order_id, 'PaynetEasy: the answer to the payment request is not clear. Check the payment in the PaynetEasy account before taking another one.');
-            $this->redirectToPaymentStep('unknown');
+            $found = $refused ? '' : $this->lookupLostSale($order, $since, $before);
+            if ($found === '') {
+                $this->redirectToPaymentStep('unknown');
+            }
+            $response['paynet-order-id'] = $found;
         }
 
         $status = $this->safePaymentStatus($order);
@@ -509,6 +528,93 @@ class payneteasy extends ModulePayment {
         if ($result === 'declined' || $result === 'error') {
             $this->redirectToPaymentStep('declined');
         }
+    }
+
+    /**
+     * A card sale of the order sent at $since got no usable answer: the gateway is asked for the
+     * sale by the order number (a status request without the gateway id). A sale of this order
+     * that the shop does not know yet, of the order amount and currency, a sale operation created
+     * around $since, is stored as the payment attempt of the order: its gateway id is returned,
+     * its result is then asked as usual. A notification of the gateway may have stored it for this
+     * order meanwhile: that id is returned too. The attempts of the order known before the sale
+     * ($before) are never taken. Any other answer changes nothing ('').
+     */
+    private function lookupLostSale($order, $since, array $before)
+    {
+        $orderId = (string) (int) $order->order_id;
+        if ((int) $orderId <= 0) {
+            return '';
+        }
+
+        $sandbox = MODULE_PAYMENT_PAYNETEASY_SANDBOX == 'Yes';
+        $action_url = $sandbox ? MODULE_PAYMENT_PAYNETEASY_SANDBOX_URL : MODULE_PAYMENT_PAYNETEASY_LIVE_URL;
+        $data = [
+            'login' => MODULE_PAYMENT_PAYNETEASY_LOGIN,
+            'client_orderid' => $orderId,
+        ];
+        $data['control'] = $this->signString(MODULE_PAYMENT_PAYNETEASY_LOGIN . $orderId, MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY);
+
+        try {
+            $paynetApi = new PaynetApi(
+                MODULE_PAYMENT_PAYNETEASY_LOGIN,
+                MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY,
+                MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID,
+                MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD,
+                $sandbox
+            );
+            $answer = (array) $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
+        } catch (\Throwable $e) {
+            \Yii::error('PaynetEasy: the sale was not looked up by the order number (' . get_class($e) . '); order ' . $orderId, 'payneteasy');
+            return '';
+        }
+
+        $field = function ($name) use ($answer) {
+            return isset($answer[$name]) && is_scalar($answer[$name]) ? trim((string) $answer[$name]) : '';
+        };
+        $paynetId = $field('paynet-order-id');
+        if ($field('type') !== 'status-response' || $field('merchant-order-id') !== $orderId || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetId)) {
+            if ($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND')) {
+                // Only the code of the answer goes to the log
+                \Yii::error('PaynetEasy: the sale was not found by the order number: '
+                    . (preg_match('/^[a-z-]{1,20}$/', $field('status')) ? $field('status') : '?') . ' '
+                    . (preg_match('/^[A-Z_]{1,64}$/', $field('error-message')) ? $field('error-message') : '') . '; order ' . $orderId, 'payneteasy');
+            }
+            return '';
+        }
+
+        $this->ensurePaymentsTable();
+        // A payment the shop already knows is not the lost sale: an attempt of the order from before
+        // this sale, or a payment of another order. Only a notification of the gateway may have
+        // stored the sale for this very order meanwhile (it is checked below like a new one)
+        $known = tep_db_fetch_array(tep_db_query("SELECT merchant_order_id FROM payneteasy_payments WHERE paynet_order_id = " . $paynetId . " LIMIT 1"));
+        if (in_array($paynetId, $before, true) || ($known && (string) (int) $known['merchant_order_id'] !== $orderId)) {
+            return '';
+        }
+
+        // The same order number may belong to another shop on the endpoint or to an old database:
+        // only the sale of the order amount and currency, created around the time of the request,
+        // is taken (the gateway gives the time with its zone)
+        $created = strtotime($field('transaction-date'));
+        if (strtolower($field('transaction-type')) !== 'sale' || !is_numeric($field('amount'))
+            || (int) round((float) $field('amount') * 100) !== (int) round((float) $this->orderAmount($order) * 100)
+            || strtoupper($field('currency')) !== strtoupper(trim((string) $order->info['currency']))
+            || !$created || $created < $since - 600 || $created > $since + 3600) {
+            \Yii::error('PaynetEasy: the payment ' . $paynetId . ' found by the order number is not the sale of this order (operation, amount, currency or time), not attached; order ' . $orderId, 'payneteasy');
+            return '';
+        }
+
+        if ($known) {
+            return $paynetId;
+        }
+
+        // A notification may store the same id meanwhile: one row
+        tep_db_query(
+            "INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) SELECT " . $paynetId . ", " . (int) $orderId
+            . " FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM payneteasy_payments WHERE paynet_order_id = " . $paynetId . " AND merchant_order_id = " . (int) $orderId . ")"
+        );
+        $this->addOrderNote($orderId, 'PaynetEasy: the card payment ' . $paynetId . ', whose request got no answer, was found in the gateway and attached to the order.');
+
+        return $paynetId;
     }
 
     /**
