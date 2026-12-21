@@ -27,6 +27,8 @@ class payneteasy extends ModulePayment {
      * True when the status request about a notified payment failed (nothing is known yet)
      */
     private $adoptRequestFailed = false;
+    /** @var array Status of each attempt the gateway named in the last status check, by gateway id */
+    private $checkedStates = [];
 
     /**
      * default values for translation
@@ -716,6 +718,17 @@ class payneteasy extends ModulePayment {
         // answered so that the gateway sends the notification again
         if ($isCallback) {
             if (!in_array($result, ['paid', 'approved', 'declined', 'error', 'mismatch'], true)) {
+                http_response_code(503);
+                header('Retry-After: 60');
+                exit('retry');
+            }
+            // A signed notification is about its own payment: a refusal of another attempt does not
+            // answer it while the gateway gave no final status of the notified payment itself (its
+            // answer was not usable), the gateway sends it again
+            $notified = trim((string) ($_REQUEST['orderid'] ?? ''));
+            if (in_array($result, ['declined', 'error'], true) && $this->isSignedCallback((string) $orderId)
+                && trim((string) ($status['paynet-order-id'] ?? '')) !== $notified
+                && !in_array($this->checkedStates[$notified] ?? '', ['approved', 'declined', 'filtered', 'error'], true)) {
                 http_response_code(503);
                 header('Retry-After: 60');
                 exit('retry');
@@ -1527,6 +1540,8 @@ class payneteasy extends ModulePayment {
             }
 
             $state = trim((string) ($response['status'] ?? ''));
+            // The status of each attempt the gateway named: a notification is answered by its own attempt
+            $this->checkedStates[(string) $paynet_order_id] = $state;
             if ($state === 'approved') {
                 return $response;
             }
