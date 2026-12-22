@@ -29,6 +29,8 @@ class payneteasy extends ModulePayment {
     private $adoptRequestFailed = false;
     /** @var array Status of each attempt the gateway named in the last status check, by gateway id */
     private $checkedStates = [];
+    /** @var array Attempts whose money the gateway reported returned or cancelled, by gateway id */
+    private $reversedAttempts = [];
 
     /**
      * default values for translation
@@ -446,7 +448,7 @@ class payneteasy extends ModulePayment {
             $response = $this->_start_transaction($order);
         } catch (\Throwable $e) {
             // The details stay in the log, not in the order note
-            \Yii::error('PaynetEasy sale failed: ' . get_class($e) . ' ' . $e->getCode() . ' ' . $e->getMessage() . '; order ' . (int) $order->order_id, 'payneteasy');
+            $this->logFailure('sale failed', $e, $order->order_id);
             $accepted = !(MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Form'
                 || ($e instanceof PaynetRequestException && !$e->isRequestSent()));
             if (!$accepted) {
@@ -512,10 +514,26 @@ class payneteasy extends ModulePayment {
         }
 
         // The server callback may record the same result at the same time
-        $result = $this->applyStatus($order, $status);
+        $result = '';
+        try {
+            $result = $this->applyStatus($order, $status);
+        } catch (\Throwable $e) {
+            $this->logFailure('the result was not recorded', $e, $order->order_id);
+            $this->redirectToPaymentStep('unknown');
+        }
 
-        // Recorded by the callback already (or being recorded): the customer sees the result itself
-        if ($result === 'recorded' || $result === 'busy') {
+        // A decline that could not be recorded is still final: the customer may pay again
+        if ($result === 'not_saved' && $this->finalState($status) !== 'approved') {
+            $this->redirectToPaymentStep('declined');
+        }
+        // Being recorded by another request, or not recorded: the customer waits on the result
+        // page, which records and checks the result again; the cart is kept
+        if ($result === 'busy' || $result === 'not_saved') {
+            tep_redirect($this->resultUrl($order));
+        }
+
+        // Recorded by the callback already: the customer sees the result itself
+        if ($result === 'recorded') {
             $state = $this->finalState($status);
             $result = $state === 'approved' ? 'paid' : $state;
         }
@@ -575,11 +593,14 @@ class payneteasy extends ModulePayment {
         };
         $paynetId = $field('paynet-order-id');
         if ($field('type') !== 'status-response' || $field('merchant-order-id') !== $orderId || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetId)) {
-            if ($field('merchant-order-id') === $orderId && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND')) {
+            // An answer about this order, or an answer without an order (an error answer): its code
+            // goes to the log, unless the gateway has no sale of the order
+            if (in_array($field('merchant-order-id'), [$orderId, ''], true) && !($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND')) {
                 // Only the code of the answer goes to the log
                 \Yii::error('PaynetEasy: the sale was not found by the order number: '
+                    . (preg_match('/^[a-z-]{1,30}$/', $field('type')) ? $field('type') : '?') . ' '
                     . (preg_match('/^[a-z-]{1,20}$/', $field('status')) ? $field('status') : '?') . ' '
-                    . (preg_match('/^[A-Z_]{1,64}$/', $field('error-message')) ? $field('error-message') : '') . '; order ' . $orderId, 'payneteasy');
+                    . (preg_match('/^[0-9]{1,10}$/', $field('error-code')) ? $field('error-code') : '-') . '; order ' . $orderId, 'payneteasy');
             }
             return '';
         }
@@ -597,11 +618,31 @@ class payneteasy extends ModulePayment {
         // only the sale of the order amount and currency, created around the time of the request,
         // is taken (the gateway gives the time with its zone)
         $created = strtotime($field('transaction-date'));
-        if (strtolower($field('transaction-type')) !== 'sale' || !is_numeric($field('amount'))
-            || (int) round((float) $field('amount') * 100) !== (int) round((float) $this->orderAmount($order) * 100)
-            || strtoupper($field('currency')) !== strtoupper(trim((string) $order->info['currency']))
-            || !$created || $created < $since - 600 || $created > $since + 3600) {
-            \Yii::error('PaynetEasy: the payment ' . $paynetId . ' found by the order number is not the sale of this order (operation, amount, currency or time), not attached; order ' . $orderId, 'payneteasy');
+        $differs = [];
+        if (strtolower($field('transaction-type')) !== 'sale') {
+            $differs[] = 'operation type';
+        }
+        if (!is_numeric($field('amount'))
+            || (int) round((float) $field('amount') * 100) !== (int) round((float) $this->orderAmount($order) * 100)) {
+            $differs[] = 'amount';
+        }
+        if (strtoupper($field('currency')) !== strtoupper(trim((string) $order->info['currency']))) {
+            $differs[] = 'currency';
+        }
+        if (!$created || $created < $since - 600 || $created > $since + 3600) {
+            $differs[] = 'time';
+        }
+        if ($differs) {
+            $what = implode(' and ', $differs);
+            \Yii::error('PaynetEasy: the payment ' . $paynetId . ' found by the order number is not the sale of this order (' . $what . '), not attached; order ' . $orderId, 'payneteasy');
+            if ($known) {
+                // Attached to this order already (by a notification): no note that it was not attached
+                return '';
+            }
+            // The merchant is told once per payment
+            $prefix = 'PaynetEasy: a payment ' . $paynetId . ' was found by the order number but not attached';
+            $this->addOrderNote($orderId, $prefix . ': its '
+                . $what . (count($differs) > 1 ? ' do' : ' does') . ' not match the order. Check the payment.', $prefix);
             return '';
         }
 
@@ -636,10 +677,34 @@ class payneteasy extends ModulePayment {
     }
 
     public function call_webhooks() {
+        $isCallback = (string) ($_GET['callback'] ?? '') === '1';
         $orderId = $_REQUEST['merchant_order'] ?? $_REQUEST['orders_id'] ?? '';
         $orderId = is_scalar($orderId) ? (string) $orderId : '';
-        $isCallback = (string) ($_GET['callback'] ?? '') === '1';
 
+        try {
+            $this->handleResult($orderId, $isCallback);
+        } catch (\Throwable $e) {
+            // The end of the request in Yii (\yii\base\ExitException, e.g. after a redirect) is not a failure
+            if (is_a($e, 'yii\base\ExitException')) {
+                throw $e;
+            }
+            $this->logFailure('the result request failed', $e, ctype_digit($orderId) ? (int) $orderId : 0);
+            // The gateway repeats the notification; the customer is not told more than that the
+            // result is not known yet
+            if ($isCallback) {
+                http_response_code(503);
+                header('Retry-After: 60');
+                exit('retry');
+            }
+            $this->redirectToPaymentStep('unknown');
+        }
+    }
+
+    /**
+     * The return of the customer or a notification of the gateway about the payment of the order
+     */
+    private function handleResult($orderId, $isCallback)
+    {
         // A request without the signature of the gateway may ask the gateway only a few
         // times from one address: the order numbers can not be tried one by one
         if (!$this->isSignedCallback($orderId) && !$this->countClientRequest()) {
@@ -678,6 +743,10 @@ class payneteasy extends ModulePayment {
                 header('Retry-After: 60');
                 exit('retry');
             }
+            if (!$isCallback) {
+                // The customer gets the text of the shop only
+                $this->redirectToPaymentStep('unknown');
+            }
             http_response_code(400);
             exit('error');
         }
@@ -687,7 +756,7 @@ class payneteasy extends ModulePayment {
         try {
             $status = $this->getPaymentStatus($order);
         } catch (\Throwable $e) {
-            \Yii::error('PaynetEasy status failed: ' . get_class($e) . ' ' . $e->getCode() . ' ' . $e->getMessage() . '; order ' . (int) $order->order_id, 'payneteasy');
+            $this->logFailure('status failed', $e, $order->order_id);
             // No answer from the gateway: the gateway repeats the notification, the customer waits
             if ($isCallback) {
                 http_response_code(503);
@@ -704,31 +773,36 @@ class payneteasy extends ModulePayment {
             $result = $state === 'approved' ? 'paid' : $state;
         }
 
-        if ($result === 'busy') {
-            // The other request records the result; the gateway repeats the notification,
-            // the customer waits
+        if ($result === 'busy' || $result === 'not_saved') {
+            // Another request records the result, or it could not be recorded now: the gateway
+            // repeats the notification, the customer waits (the page records it again); a decline
+            // that could not be recorded is still final, the customer may pay again
             if (!$isCallback) {
+                if ($result === 'not_saved' && $this->finalState($status) !== 'approved') {
+                    $this->redirectToPaymentStep('declined');
+                }
                 $this->waitPage((int) $order->order_id);
             }
             http_response_code(503);
+            header('Retry-After: 60');
             exit('busy');
         }
         // The gateway needs only the answer code: it stops sending the notification after
         // HTTP 200, so 200 only for a final result; a status that is not final yet is
         // answered so that the gateway sends the notification again
         if ($isCallback) {
-            if (!in_array($result, ['paid', 'approved', 'declined', 'error', 'mismatch'], true)) {
+            if (!in_array($result, ['paid', 'approved', 'declined', 'error', 'mismatch', 'reversed'], true)) {
                 http_response_code(503);
                 header('Retry-After: 60');
                 exit('retry');
             }
-            // A signed notification is about its own payment: a refusal of another attempt does not
-            // answer it while the gateway gave no final status of the notified payment itself (its
-            // answer was not usable), the gateway sends it again
+            // A signed notification is about its own payment: a refusal or a returned payment of another
+            // attempt does not answer it while the gateway gave no final status of the notified payment
+            // itself (its answer was not usable), the gateway sends it again
             $notified = trim((string) ($_REQUEST['orderid'] ?? ''));
-            if (in_array($result, ['declined', 'error'], true) && $this->isSignedCallback((string) $orderId)
+            if (in_array($result, ['declined', 'error', 'reversed'], true) && $this->isSignedCallback((string) $orderId)
                 && trim((string) ($status['paynet-order-id'] ?? '')) !== $notified
-                && !in_array($this->checkedStates[$notified] ?? '', ['approved', 'declined', 'filtered', 'error'], true)) {
+                && !in_array($this->checkedStates[$notified] ?? '', ['approved', 'declined', 'filtered', 'error', 'reversed'], true)) {
                 http_response_code(503);
                 header('Retry-After: 60');
                 exit('retry');
@@ -736,6 +810,14 @@ class payneteasy extends ModulePayment {
             // The cart is emptied when the payment is recorded
             if ($result === 'approved') {
                 $this->clearCart($order);
+            }
+            // The gateway could not be asked about the notified payment (the result of another
+            // attempt is recorded): the gateway sends the notification again
+            if ($this->isSignedCallback((string) $orderId) && ($this->checkedStates[$notified] ?? '') === 'unchecked'
+                && trim((string) ($status['paynet-order-id'] ?? '')) !== $notified) {
+                http_response_code(503);
+                header('Retry-After: 60');
+                exit('retry');
             }
             exit('OK');
         }
@@ -747,20 +829,21 @@ class payneteasy extends ModulePayment {
             }
             tep_redirect(tep_href_link('checkout/success', 'order_id=' . (int) $order->order_id, 'SSL'));
         }
+        // The customer gets the texts of the payment step, chosen by their codes (as after the sale)
         if ($result === 'mismatch') {
-            echo '<div class="error" style="text-align: center;width: 100%;">';
-            echo '<p>' . htmlspecialchars(self::TEXT_PAYMENT_TO_CHECK, ENT_QUOTES, 'UTF-8') . '</p>';
-            echo '<p><a class="btn-1 btn-buy" href="'.HTTP_SERVER.'">Return on homepage</a></p>';
-            echo '</div>';
-        } elseif ($result === 'error' || $result === 'declined') {
-            echo '<div class="' . ($result === 'error' ? 'error' : 'declined') . '" style="text-align: center;width: 100%;">';
-            echo '<p>' . ($result === 'error' ? 'The payment was not completed.' : 'Your payment was declined.') . '</p>';
-            echo '<p><a class="btn-1 btn-buy" href="'.HTTP_SERVER.'">Return on homepage</a></p>';
-            echo '</div>';
-        } else {
-            // Not final yet: the customer waits, the page asks again
-            $this->waitPage((int) $order->order_id);
+            $this->redirectToPaymentStep('check');
         }
+        if ($result === 'error' || $result === 'declined') {
+            $this->redirectToPaymentStep('declined');
+        }
+        if ($result === 'reversed') {
+            // The money of the payment was returned: the result is not known to the customer,
+            // the shop checks the payment
+            $this->redirectToPaymentStep('unknown');
+        }
+        // Not final yet (in progress, no usable answer, an operation that is not the sale):
+        // the customer waits, the page asks again
+        $this->waitPage((int) $order->order_id);
     }
 
     /**
@@ -809,6 +892,8 @@ class payneteasy extends ModulePayment {
     /**
      * A page that asks again in a few seconds; the gateway only needs the answer code.
      * Every 10 seconds at most: the requests of one address to this page are limited.
+     *
+     * @return never
      */
     private function waitPage($orderId, $seconds = 10)
     {
@@ -861,7 +946,7 @@ class payneteasy extends ModulePayment {
             // Nothing is known about the payment now: a notification is answered so that
             // the gateway sends it again
             $this->adoptRequestFailed = true;
-            \Yii::error('PaynetEasy status for a notified payment failed: ' . get_class($e) . ' ' . $e->getMessage() . '; order ' . (int) $orderId, 'payneteasy');
+            $this->logFailure('status for a notified payment failed', $e, $orderId);
             return false;
         }
 
@@ -896,13 +981,19 @@ class payneteasy extends ModulePayment {
      * a status set by the merchant is kept, an approved payment is still recorded.
      *
      * @return string paid (recorded before), approved, mismatch, declined, error,
-     *                recorded (this result was recorded before), busy, or the not final status
+     *                recorded (this result was recorded before), busy (another request holds
+     *                the order), not_saved (the result could not be recorded), reversed
+     *                (the money of the payment was returned), unconfirmed (an approved
+     *                operation that is not the sale), or the not final status
      */
     private function applyStatus($order, array $status)
     {
+        $raw = trim((string) ($status['status'] ?? ''));
         $state = $this->finalState($status);
-        if ($state === '') {
-            return trim((string) ($status['status'] ?? ''));
+        // The merchant notes about a returned payment or another operation are written under
+        // the lock of the order as well
+        if ($state === '' && !in_array($raw, ['reversed', 'unconfirmed'], true) && !$this->reversedAttempts) {
+            return $raw;
         }
 
         $lock = 'payneteasy_order_' . (int) $order->order_id;
@@ -917,6 +1008,34 @@ class payneteasy extends ModulePayment {
                 'orders_payment_module'   => $this->code,
                 'orders_payment_status'   => \common\helpers\OrderPayment::OPYS_SUCCESSFUL,
             ])->exists();
+
+            // Every attempt whose money was returned gets its own note, whichever attempt decides
+            $decisive = preg_replace('/[^0-9]/', '', (string) ($status['paynet-order-id'] ?? ''));
+            foreach (array_keys($this->reversedAttempts) as $reversedId) {
+                // A failed note does not stop the result: it is written at the next check
+                try {
+                    $this->noteReversal($order, (string) $reversedId, $paid, $raw === 'reversed' && (string) $reversedId === $decisive);
+                } catch (\Throwable $e) {
+                    $this->logFailure('the note about a returned payment was not written', $e, $order->order_id);
+                }
+            }
+            if ($raw === 'reversed') {
+                return $paid ? 'paid' : 'reversed';
+            }
+            if ($raw === 'unconfirmed') {
+                $type = strtolower(trim((string) ($status['transaction-type'] ?? '')));
+                $prefix = 'PaynetEasy: the payment ' . $decisive . " has an approved operation '"
+                    . (preg_match('/^[a-z_-]{1,20}$/', $type) ? $type : '?') . "' that is not the sale";
+                $this->addOrderNote($order->order_id, $prefix . ($paid
+                    ? '; the order was recorded as paid before: check the payment.'
+                    : '; the order was not marked as paid. Check the payment.'), $prefix);
+                // An order recorded as paid before stays paid: the notification is answered
+                return $paid ? 'paid' : 'unconfirmed';
+            }
+            if ($state === '') {
+                return $raw;
+            }
+
             if ($paid) {
                 return 'paid';
             }
@@ -938,26 +1057,83 @@ class payneteasy extends ModulePayment {
             }
 
             $approved = $state === 'approved';
+            $payment = preg_replace('/[^0-9]/', '', $transactionId);
             if (!$this->savePayment($order, $status, $approved)) {
-                // Nothing recorded: the gateway repeats the notification
-                return 'busy';
+                // Nothing recorded: the gateway repeats the notification, the customer waits
+                \Yii::error('PaynetEasy: the ' . $state . ' result of the payment ' . $payment . ' was not recorded; order ' . (int) $order->order_id, 'payneteasy');
+                if ($approved) {
+                    // One note per payment: the time of the first failure
+                    $prefix = 'PaynetEasy: payment ' . $payment . ' was approved but could not be recorded in the order';
+                    try {
+                        $this->addOrderNote($order->order_id, $prefix . ' at ' . date('Y-m-d H:i:s')
+                            . '; if the order is paid now, ignore this note, otherwise check the order and the payment.', $prefix);
+                    } catch (\Throwable $e) {
+                        $this->logFailure('the note about an unrecorded payment was not written', $e, $order->order_id);
+                    }
+                }
+                return 'not_saved';
             }
 
-            $newStatus = $approved ? $this->paidStatusId() : $this->failedStatusId();
-            if ($newStatus > 0 && $this->mayChangeOrderStatus($order->order_id)) {
-                \common\helpers\Order::setStatus($order->order_id, $newStatus, [
-                    'comments' => '',
-                    'customer_notified' => 0,
-                ]);
-            } elseif ($approved) {
-                $this->addOrderNote($order->order_id, 'PaynetEasy: payment ' . preg_replace('/[^0-9]/', '', $transactionId)
-                    . ' was approved and recorded. The order status set before is kept.');
+            try {
+                $newStatus = $approved ? $this->paidStatusId() : $this->failedStatusId();
+                if ($newStatus > 0 && $this->mayChangeOrderStatus($order->order_id)) {
+                    \common\helpers\Order::setStatus($order->order_id, $newStatus, [
+                        'comments' => '',
+                        'customer_notified' => 0,
+                    ]);
+                } elseif ($approved) {
+                    $this->addOrderNote($order->order_id, 'PaynetEasy: payment ' . $payment
+                        . ' was approved and recorded. The order status set before is kept.');
+                }
+            } catch (\Throwable $e) {
+                // The payment is recorded already: a repeated request finds it and does not
+                // change the order status, so the merchant is told here
+                $this->logFailure('the order status was not changed', $e, $order->order_id);
+                if ($approved) {
+                    try {
+                        $this->addOrderNote($order->order_id, 'PaynetEasy: payment ' . $payment
+                            . ' was approved and recorded, but the order status could not be changed; check the order.');
+                    } catch (\Throwable $ignored) {
+                        // The log line above stays
+                    }
+                }
             }
 
             return $state;
         } finally {
             tep_db_query("SELECT RELEASE_LOCK('" . $lock . "')");
         }
+    }
+
+    /**
+     * The money of the payment was returned or cancelled at the gateway (reversal, chargeback,
+     * cancel, void): one note per payment. $paid: the order was recorded as paid before;
+     * $decisive: this payment decides the result of the order (it is not marked as paid).
+     * Called under the lock of the order.
+     */
+    private function noteReversal($order, $paynetId, $paid, $decisive)
+    {
+        $prefix = 'PaynetEasy: the money of the payment ' . preg_replace('/[^0-9]/', '', (string) $paynetId)
+            . ' was returned or cancelled at the gateway (refund, chargeback or cancel).';
+        if ($paid) {
+            $end = ' The order was recorded as paid before: check the payment and the order in the PaynetEasy account.';
+        } elseif ($decisive) {
+            $end = ' The order is not marked as paid: check the payment in the PaynetEasy account.';
+        } else {
+            $end = ' Check the payment and the order in the PaynetEasy account.';
+        }
+        $this->addOrderNote($order->order_id, $prefix . $end, $prefix);
+    }
+
+    /**
+     * A short log line about a failure: the class and the numeric code only (for a gateway
+     * request: the cURL error or the HTTP code). The text of an exception may carry request
+     * or customer data (addresses, card numbers): it is not logged.
+     */
+    private function logFailure($what, \Throwable $e, $orderId)
+    {
+        \Yii::error('PaynetEasy: ' . $what . ': ' . get_class($e) . ' ' . (int) $e->getCode()
+            . '; order ' . (int) $orderId, 'payneteasy');
     }
 
     /**
@@ -982,9 +1158,20 @@ class payneteasy extends ModulePayment {
     }
 
     /**
-     * Payment record of the gateway result: successful for an approved sale, cancelled otherwise
+     * Payment record of the gateway result: successful for an approved sale, cancelled otherwise.
+     * False when it was not saved (also when saving failed with an exception).
      */
     private function savePayment($order, array $status, $approved)
+    {
+        try {
+            return $this->savePaymentRecord($order, $status, $approved);
+        } catch (\Throwable $e) {
+            $this->logFailure('the payment record was not saved', $e, $order->order_id);
+            return false;
+        }
+    }
+
+    private function savePaymentRecord($order, array $status, $approved)
     {
         $orderPayment = new \common\models\OrdersPayment();
         $orderPayment->orders_payment_module = $this->code;
@@ -1165,10 +1352,14 @@ class payneteasy extends ModulePayment {
     /**
      * Adds a comment to the order history once, the order status is not changed
      */
-    private function addOrderNote($order_id, $comment)
+    private function addOrderNote($order_id, $comment, $prefix = '')
     {
+        // With a prefix, a note that starts the same way counts as written (its end may differ)
+        $match = $prefix !== ''
+            ? "comments LIKE '" . tep_db_input(addcslashes($prefix, '%_\\')) . "%'"
+            : "comments = '" . tep_db_input($comment) . "'";
         $exists = tep_db_fetch_array(tep_db_query(
-            "SELECT orders_id FROM " . TABLE_ORDERS_STATUS_HISTORY . " WHERE orders_id = '" . (int) $order_id . "' AND comments = '" . tep_db_input($comment) . "' LIMIT 1"
+            "SELECT orders_id FROM " . TABLE_ORDERS_STATUS_HISTORY . " WHERE orders_id = '" . (int) $order_id . "' AND " . $match . " LIMIT 1"
         ));
         if ($exists) {
             return;
@@ -1484,10 +1675,16 @@ class payneteasy extends ModulePayment {
     /**
      * Status of the order payment: all attempts of the order are checked, newest first
      * (the customer may pay in an older tab; gateway ids grow with every payment).
-     * An approved attempt wins, then a processing one, otherwise the latest attempt.
+     * An approved sale wins (the other attempts are still checked for returned payments),
+     * then a processing attempt, then any other attempt whose status is not final, then
+     * a returned payment, otherwise the latest attempt. An approved return or
+     * cancel of the money (reversal, chargeback, cancel, void) is not a payment: it is given as
+     * 'reversed'. An approved operation of any other kind is given as 'unconfirmed' (not final).
      */
     public function getPaymentStatus($order)
     {
+        // The returned payments of this check only
+        $this->reversedAttempts = [];
         $attempts = [];
         $attempts_query = tep_db_query("SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = '" . (int) $order->order_id . "' ORDER BY paynet_order_id DESC LIMIT 5");
         while ($row = tep_db_fetch_array($attempts_query)) {
@@ -1519,8 +1716,11 @@ class payneteasy extends ModulePayment {
 
         $latest = null;
         $processing = null;
+        $reversed = null;
+        $open = null;
+        $sale = null;
 
-        foreach ($attempts as $paynet_order_id) {
+        foreach ($attempts as $index => $paynet_order_id) {
             $data = [
                 'login' => MODULE_PAYMENT_PAYNETEASY_LOGIN,
                 'client_orderid' => (string)$order->order_id,
@@ -1528,7 +1728,23 @@ class payneteasy extends ModulePayment {
             ];
             $data['control'] = $this->signStatusRequest($data, MODULE_PAYMENT_PAYNETEASY_LOGIN, MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY);
 
-            $response = $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
+            if ($sale === null) {
+                $response = $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
+            } else {
+                // The approved sale is known already: a failed request about another attempt
+                // does not hide it, the remaining attempts are not asked then
+                try {
+                    $response = $paynetApi->status($data, MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD, $sandbox, $action_url, MODULE_PAYMENT_PAYNETEASY_ENDPOINT_ID);
+                } catch (\Throwable $e) {
+                    $this->logFailure('status of another attempt failed', $e, $order->order_id);
+                    // The attempts not asked are not known: a notification about one of them
+                    // is answered so that the gateway sends it again
+                    foreach (array_slice($attempts, $index) as $unchecked) {
+                        $this->checkedStates[(string) $unchecked] = 'unchecked';
+                    }
+                    break;
+                }
+            }
 
             // The gateway answers for any transaction id: use only answers for this attempt
             // of this order, also when the order has one attempt only
@@ -1540,20 +1756,51 @@ class payneteasy extends ModulePayment {
             }
 
             $state = trim((string) ($response['status'] ?? ''));
+            if ($state === 'approved') {
+                $type = strtolower(trim((string) ($response['transaction-type'] ?? '')));
+                if (in_array($type, ['reversal', 'chargeback', 'cancel', 'void'], true)) {
+                    // The last operation of the attempt returned or cancelled the money: not a payment
+                    $state = 'reversed';
+                } elseif ($type !== 'sale' && $type !== '') {
+                    // An approved operation of another kind is not taken as the payment of the order
+                    // (an answer without the operation is the sale, as before)
+                    $state = 'unconfirmed';
+                    \Yii::error('PaynetEasy: the approved operation of the payment ' . (int) $paynet_order_id . ' is not a sale ('
+                        . (preg_match('/^[a-z_-]{1,20}$/', $type) ? $type : '?') . '), not taken as paid; order ' . (int) $order->order_id, 'payneteasy');
+                }
+                $response['status'] = $state;
+            }
             // The status of each attempt the gateway named: a notification is answered by its own attempt
             $this->checkedStates[(string) $paynet_order_id] = $state;
             if ($state === 'approved') {
-                return $response;
+                // The approved sale wins; the other attempts are still checked for returned payments
+                if ($sale === null) {
+                    $sale = $response;
+                }
+                continue;
+            }
+            if ($state === 'reversed') {
+                // Kept before a decline of another attempt: the merchant has to check the payment
+                if ($reversed === null) {
+                    $reversed = $response;
+                }
+                $this->reversedAttempts[(string) $paynet_order_id] = true;
+                continue;
             }
             if ($state === 'processing' && $processing === null) {
                 $processing = $response;
+            }
+            if ($open === null && $this->finalState($response) === '') {
+                $open = $response;
             }
             if ($latest === null) {
                 $latest = $response;
             }
         }
 
-        return $processing ?? $latest ?? ['status' => ''];
+        // An attempt whose status is not final may still be paid: it comes before a returned
+        // payment and before a decline of another attempt; a returned payment comes before a decline
+        return $sale ?? $processing ?? $open ?? $reversed ?? $latest ?? ['status' => ''];
     }
 
     /**
