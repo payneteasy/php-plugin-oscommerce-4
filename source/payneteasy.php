@@ -105,6 +105,11 @@ class payneteasy extends ModulePayment {
             $branddetection = $this->assetUrl('lib/common/modules/orderPayment/payneteasy/js/BrandDetection.js');
             $creditcard = $this->assetUrl('lib/common/modules/orderPayment/payneteasy/js/creditcard.js');
             $cc = $this->assetUrl('lib/common/modules/orderPayment/payneteasy/js/cc.js');
+            // A changed script (the card token field) is not taken from the browser cache
+            $ccTime = @filemtime(__DIR__ . '/payneteasy/js/cc.js');
+            if ($ccTime) {
+                $cc .= '?v=' . (int) $ccTime;
+            }
             $payneteasycss = $this->assetUrl('lib/common/modules/orderPayment/payneteasy/css/payneteasy.css');
             \Yii::$app->getView()->registerJsFile($branddetection);
             \Yii::$app->getView()->registerJsFile($creditcard);
@@ -237,6 +242,9 @@ class payneteasy extends ModulePayment {
             
         $customer_id = \Yii::$app->user->getId();
 
+        // The card fields carry the token of this session: card data is taken only with it
+        $card_token = $this->cardFormToken();
+
         $script = '<script type="text/javascript">'
                   . 'var payneteasy_cc_months = ' . json_encode($months_array) . ';'
                   . 'var payneteasy_cc_years = ' . json_encode($years_array) . ';'
@@ -245,6 +253,7 @@ class payneteasy extends ModulePayment {
                   . 'var payneteasy_postcode = ' . json_encode((string)($billing_address["postcode"] ?? ''), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) . ';'
                   . 'var payneteasy_customer_id = ' . json_encode((string)$customer_id, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) . ';'
                   . 'var payneteasy_payment_method = \'' . MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD . '\';'
+                  . 'var payneteasy_card_token = ' . json_encode((string)$card_token) . ';'
                   . 'var payneteasy_brand_logo_path = \'' . $this->assetUrl('lib/common/modules/orderPayment/payneteasy/images') . '\';'
                 . '</script>';
                 
@@ -343,11 +352,13 @@ class payneteasy extends ModulePayment {
             'first_name' => $customer['first_name'],
             'last_name'  => $customer['last_name'],
 //            'redirect_success_url'      => HTTP_SERVER.'/checkout/success?order_id='.$order->order_id,
-            'redirect_success_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . $order->order_id, 'SSL'),
+            // The customer addresses carry the return token of the order: the result page knows its customer
+            'redirect_success_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . (int) $order->order_id . $this->returnTokenParam($order->order_id), 'SSL'),
 //            'redirect_fail_url'      => HTTP_SERVER.'/checkout?payment_error=PaynetEasy&order_id='.$order->order_id,
-            'redirect_fail_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=error&orders_id=' . $order->order_id, 'SSL'),
+            'redirect_fail_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=error&orders_id=' . (int) $order->order_id . $this->returnTokenParam($order->order_id), 'SSL'),
 //            'redirect_url' => HTTP_SERVER.'/checkout/success?order_id='.$order->order_id,
-            'redirect_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . $order->order_id, 'SSL'),
+            // Also the return address after the 3-D Secure page
+            'redirect_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . (int) $order->order_id . $this->returnTokenParam($order->order_id), 'SSL'),
             // The server callback has its own mark: it gets a short answer, not a page
             'server_callback_url' => tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&callback=1&orders_id=' . $order->order_id, 'SSL'),
         ];
@@ -682,7 +693,13 @@ class payneteasy extends ModulePayment {
         $orderId = is_scalar($orderId) ? (string) $orderId : '';
 
         try {
-            $this->handleResult($orderId, $isCallback);
+            // The kind of the request is known before the order is read: a signed request of the
+            // gateway, the customer of the order, or anyone else
+            $kind = $this->requestKind($orderId);
+            if ($kind === '') {
+                $this->answerUnknownRequest($isCallback);
+            }
+            $this->handleResult($orderId, $isCallback, $kind === 'signed');
         } catch (\Throwable $e) {
             // The end of the request in Yii (\yii\base\ExitException, e.g. after a redirect) is not a failure
             if (is_a($e, 'yii\base\ExitException')) {
@@ -701,15 +718,21 @@ class payneteasy extends ModulePayment {
     }
 
     /**
-     * The return of the customer or a notification of the gateway about the payment of the order
+     * The return of the customer or a notification of the gateway about the payment of the order.
+     * Only for a signed request of the gateway ($signed) or the customer of the order (see requestKind()).
      */
-    private function handleResult($orderId, $isCallback)
+    private function handleResult($orderId, $isCallback, $signed)
     {
-        // A request without the signature of the gateway may ask the gateway only a few
-        // times from one address: the order numbers can not be tried one by one
-        if (!$this->isSignedCallback($orderId) && !$this->countClientRequest()) {
-            http_response_code(429);
-            $this->waitPage(ctype_digit($orderId) ? (int) $orderId : 0, 60);
+        // The same signed request is handled once in 3 seconds: a repeat waits (the customer
+        // return and the notification carry the same signature, each has its own window)
+        if ($signed && !$this->claimWindow('signed|' . ($isCallback ? 'callback' : 'return') . '|'
+                . strtolower(trim((string) $_REQUEST['control'])), 3)) {
+            if ($isCallback) {
+                http_response_code(503);
+                header('Retry-After: 3');
+                exit('busy');
+            }
+            $this->waitPage((int) $orderId, 3);
         }
 
         // Only orders sent to the gateway by this module; a callback for a payment whose
@@ -718,7 +741,7 @@ class payneteasy extends ModulePayment {
         $known = ctype_digit($orderId) ? tep_db_fetch_array(tep_db_query(
             "SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = " . (int) $orderId
         )) : false;
-        if ($known && $this->isSignedCallback($orderId)) {
+        if ($known && $signed) {
             $notified_id = (string) ($_REQUEST['orderid'] ?? '');
             $stored = tep_db_fetch_array(tep_db_query(
                 "SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = " . (int) $orderId
@@ -735,7 +758,8 @@ class payneteasy extends ModulePayment {
                 exit('retry');
             }
         }
-        if (!ctype_digit($orderId) || (!$known && !$this->adoptCallbackPayment((int) $orderId))) {
+        // A payment id is taken from a request signed by the gateway only
+        if (!ctype_digit($orderId) || (!$known && !($signed && $this->adoptCallbackPayment((int) $orderId)))) {
             // The gateway could not be asked about the notified payment: it is not refused,
             // the gateway sends the notification again
             if ($isCallback && $this->adoptRequestFailed) {
@@ -749,6 +773,12 @@ class payneteasy extends ModulePayment {
             }
             http_response_code(400);
             exit('error');
+        }
+
+        // The customer asks the gateway about the order once in 3 seconds at most: inside the window
+        // the waiting page is shown without a request (signed requests have their own window above)
+        if (!$signed && !$this->claimWindow('order|' . (int) $orderId, 3)) {
+            $this->waitPage((int) $orderId, 3);
         }
 
         $order = $this->manager->getOrderInstanceWithId('\common\classes\Order', (int) $orderId);
@@ -886,12 +916,79 @@ class payneteasy extends ModulePayment {
 
     private function resultUrlFor($orderId)
     {
-        return tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . (int) $orderId, 'SSL');
+        return tep_href_link('callback/webhooks.payment.' . $this->code, 'action=success&orders_id=' . (int) $orderId . $this->returnTokenParam($orderId), 'SSL');
+    }
+
+    /**
+     * Return token of the order: the first 32 hex digits of an HMAC of the order number with the
+     * control key. Nothing is stored; '' without a control key.
+     */
+    private function returnToken($orderId)
+    {
+        $key = trim((string) MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY);
+        if ($key === '' || (int) $orderId <= 0) {
+            return '';
+        }
+
+        return substr(hash_hmac('sha256', 'return:' . (int) $orderId, $key), 0, 32);
+    }
+
+    /**
+     * The return token as a parameter of a customer address ('' without a control key)
+     */
+    private function returnTokenParam($orderId)
+    {
+        $token = $this->returnToken($orderId);
+
+        return $token !== '' ? '&rt=' . $token : '';
+    }
+
+    /**
+     * Kind of a request to the result address, found before the order is read:
+     * 'signed' (a valid signature of the gateway for the order), 'owner' (the return token of the
+     * order in the address, or the customer of this session placed the order), '' for anyone else.
+     * A server notification (callback=1) is taken with the signature of the gateway only.
+     */
+    private function requestKind($orderId)
+    {
+        if ($this->isSignedCallback($orderId)) {
+            return 'signed';
+        }
+        if ((string) ($_GET['callback'] ?? '') === '1' || !preg_match('/^[1-9][0-9]{0,9}$/', $orderId)) {
+            return '';
+        }
+
+        $token = $_GET['rt'] ?? '';
+        $expected = $this->returnToken($orderId);
+        if ($expected !== '' && is_string($token) && hash_equals($expected, strtolower($token))) {
+            return 'owner';
+        }
+
+        // Orders placed before the return token: the customer of the session only
+        return $this->isSessionCustomerOrder((int) $orderId) ? 'owner' : '';
+    }
+
+    /**
+     * The answer to a request that is neither signed by the gateway nor of the customer of the
+     * order: the same for any order number (whether the order exists, its payment method and
+     * result). Nothing is read, locked, asked or written.
+     *
+     * @return never
+     */
+    private function answerUnknownRequest($isCallback)
+    {
+        if ($isCallback) {
+            http_response_code(400);
+            exit('error');
+        }
+        // The home page of the shop (the Yii home address where the shop defines no home page file)
+        tep_redirect(defined('FILENAME_DEFAULT') ? tep_href_link(FILENAME_DEFAULT, '', 'SSL') : \Yii::$app->getHomeUrl());
+        exit;
     }
 
     /**
      * A page that asks again in a few seconds; the gateway only needs the answer code.
-     * Every 10 seconds at most: the requests of one address to this page are limited.
+     * The customer's requests to the gateway are limited per order (claimWindow()).
      *
      * @return never
      */
@@ -913,7 +1010,8 @@ class payneteasy extends ModulePayment {
     private function adoptCallbackPayment($orderId)
     {
         $paynetId = (string) ($_REQUEST['orderid'] ?? '');
-        if ($orderId <= 0 || !preg_match('/^\d{1,20}$/', $paynetId)) {
+        // A payment id is never taken from a request without the signature of the gateway
+        if ($orderId <= 0 || !preg_match('/^\d{1,20}$/', $paynetId) || !$this->isSignedCallback((string) $orderId)) {
             return false;
         }
 
@@ -956,9 +1054,7 @@ class payneteasy extends ModulePayment {
             || trim((string) ($response['status'] ?? '')) === '') {
             // A notification signed by the gateway names a payment of this order: an answer
             // that does not confirm it yet (an error answer) is not a refusal, it comes again
-            if ($this->isSignedCallback((string) $orderId)) {
-                $this->adoptRequestFailed = true;
-            }
+            $this->adoptRequestFailed = true;
             return false;
         }
 
@@ -1240,12 +1336,13 @@ class payneteasy extends ModulePayment {
     }
 
     /**
-     * Counts a request that may ask the gateway, per client address: false when the
-     * address has made 60 such requests in 10 minutes
+     * A time window per key: true when the key was not claimed in the last $seconds (the window
+     * starts now), false inside the window. One small file per key in the temporary folder;
+     * when the folder can not be used safely, no window is kept (true).
      */
-    private function countClientRequest()
+    private function claimWindow($key, $seconds)
     {
-        $dir = rtrim(sys_get_temp_dir(), '/') . '/payneteasy_limit_' . (function_exists('posix_geteuid') ? posix_geteuid() : 'u');
+        $dir = rtrim(sys_get_temp_dir(), '/') . '/payneteasy_window_' . (function_exists('posix_geteuid') ? posix_geteuid() : 'u');
         if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
             return true;
         }
@@ -1254,7 +1351,18 @@ class payneteasy extends ModulePayment {
             return true;
         }
 
-        $file = $dir . '/' . hash('sha256', 'osc4|' . (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        // Now and then the files of windows that ended long ago are removed
+        if (mt_rand(1, 100) === 1) {
+            foreach ((array) glob($dir . '/*') as $old) {
+                if (is_string($old) && preg_match('/\/[0-9a-f]{64}$/', $old) && !is_link($old) && @filemtime($old) < time() - 600) {
+                    @unlink($old);
+                }
+            }
+        }
+
+        // Shops of the same system user have their own windows: the control key of the shop is
+        // part of the hash (it never appears in a file name in clear)
+        $file = $dir . '/' . hash('sha256', 'osc4|' . (string) MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY . '|' . (string) $key);
         if (is_link($file)) {
             return true;
         }
@@ -1265,17 +1373,15 @@ class payneteasy extends ModulePayment {
 
         try {
             flock($handle, LOCK_EX);
-            $now = time();
-            $hits = array_filter(array_map('intval', explode(',', (string) stream_get_contents($handle))), function ($t) use ($now) {
-                return $t > $now - 600;
-            });
-            if (count($hits) >= 60) {
+            $now = microtime(true);
+            $last = (float) stream_get_contents($handle);
+            // A time in the future (a changed clock) does not keep the window
+            if ($last > $now - $seconds && $last <= $now + 1) {
                 return false;
             }
-            $hits[] = $now;
             ftruncate($handle, 0);
             rewind($handle);
-            fwrite($handle, implode(',', $hits));
+            fwrite($handle, sprintf('%.3F', $now));
 
             return true;
         } finally {
@@ -1285,9 +1391,9 @@ class payneteasy extends ModulePayment {
     }
 
     /**
-     * True when the customer of the order is the customer of this session
+     * The customer of this session (0 without a signed-in customer)
      */
-    private function isOrderOfSession($order)
+    private function sessionCustomerId()
     {
         $session_customer = 0;
         if (!\Yii::$app->user->isGuest) {
@@ -1297,7 +1403,38 @@ class payneteasy extends ModulePayment {
             $session_customer = (int) ($_SESSION['customer_id'] ?? 0);
         }
 
+        return $session_customer;
+    }
+
+    /**
+     * True when the customer of the order is the customer of this session
+     */
+    private function isOrderOfSession($order)
+    {
+        $session_customer = $this->sessionCustomerId();
+
         return $session_customer > 0 && $session_customer === (int) $order->customer['id'];
+    }
+
+    /**
+     * True when the customer of this session placed the order. Without a signed-in customer
+     * nothing is read; any failure counts as not the customer.
+     */
+    private function isSessionCustomerOrder($orderId)
+    {
+        try {
+            $session_customer = $this->sessionCustomerId();
+            if ($session_customer <= 0 || $orderId <= 0) {
+                return false;
+            }
+
+            return (bool) tep_db_fetch_array(tep_db_query(
+                "SELECT orders_id FROM " . TABLE_ORDERS . " WHERE orders_id = " . (int) $orderId
+                . " AND customers_id = " . (int) $session_customer . " LIMIT 1"
+            ));
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     private function clearCart($order)
@@ -1396,7 +1533,23 @@ class payneteasy extends ModulePayment {
         $this->forgetCardData();
 
         // Card fields are entered on the shop page only in the direct mode
+        $tokenValid = false;
         if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct') {
+            // Card data is taken only from the card fields of this session (their token):
+            // a request from another site does not start a payment. The admin pages have no
+            // card fields: no card data is taken there (as before, the sale gets no card).
+            $expected = $this->manager ? $this->manager->get('payneteasy-card-token') : null;
+            $given = $_POST['payneteasy-card-token'] ?? '';
+            $tokenValid = is_string($expected) && preg_match('/^[0-9a-f]{32}$/', $expected)
+                && is_string($given) && hash_equals($expected, $given);
+            if (!$tokenValid) {
+                $this->dropPostedCardFields();
+                if ($this->checkView() != 'admin') {
+                    $this->redirectToPaymentStep('not_accepted');
+                }
+            }
+        }
+        if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct' && $tokenValid) {
             $card = json_encode([
                 'number' => str_replace(' ', '', (string)($_POST['payneteasy-card-number'] ?? '')),
                 'month'  => (string)($_POST['payneteasy-card-expiry-month'] ?? ''),
@@ -1409,22 +1562,47 @@ class payneteasy extends ModulePayment {
             // The session keeps the card data only encrypted with the application key
             $this->manager->set('payneteasy-card', base64_encode(\Yii::$app->security->encryptByKey($card, $this->cardDataKey())));
 
-            // The fields are not left in the request: the checkout keeps posted fields in the session
-            $cardFields = ['payneteasy-card-number', 'payneteasy-card-expiry-month', 'payneteasy-card-expiry-year',
-                           'payneteasy-card-name', 'payneteasy-card-cvv'];
-            foreach ($cardFields as $field) {
-                unset($_POST[$field], $_REQUEST[$field]);
-            }
-            $request = \Yii::$app->request;
-            if (method_exists($request, 'setBodyParams') && is_array($request->getBodyParams())) {
-                $request->setBodyParams(array_diff_key($request->getBodyParams(), array_flip($cardFields)));
-            }
-            $this->forgetCardData(false);
+            $this->dropPostedCardFields();
         }
 
         $this->manager->set('payneteasy-card-address', $_POST['payneteasy-card-address'] ?? '');
         $this->manager->set('payneteasy-card-zip', $_POST['payneteasy-card-zip'] ?? '');
         $this->manager->set('payneteasy-remote-address', $_SERVER['REMOTE_ADDR']);
+    }
+
+    /**
+     * The card fields are not left in the request: the checkout keeps posted fields in the session
+     */
+    private function dropPostedCardFields()
+    {
+        $cardFields = ['payneteasy-card-number', 'payneteasy-card-expiry-month', 'payneteasy-card-expiry-year',
+                       'payneteasy-card-name', 'payneteasy-card-cvv'];
+        foreach ($cardFields as $field) {
+            unset($_POST[$field], $_REQUEST[$field]);
+        }
+        $request = \Yii::$app->request;
+        if (method_exists($request, 'setBodyParams') && is_array($request->getBodyParams())) {
+            $request->setBodyParams(array_diff_key($request->getBodyParams(), array_flip($cardFields)));
+        }
+        $this->forgetCardData(false);
+    }
+
+    /**
+     * Token of the card fields: random, kept in the session, the same for the whole session
+     * (the checkout may render the payment methods again)
+     */
+    private function cardFormToken()
+    {
+        if (!$this->manager) {
+            return '';
+        }
+        $token = $this->manager->get('payneteasy-card-token');
+        if (!is_string($token) || !preg_match('/^[0-9a-f]{32}$/', $token)) {
+            $token = bin2hex(random_bytes(16));
+            $this->manager->set('payneteasy-card-token', $token);
+        }
+
+        return $token;
     }
 
     /**
