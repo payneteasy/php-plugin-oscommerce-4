@@ -268,18 +268,36 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY
         );
 
+        // The refunded total of the payment the gateway shows once this refund is made: a refund
+        // whose request gets no answer is told by it (see RefundCheck::askTotal()). It starts from
+        // the total the gateway shows now; when that is not known, or differs from the refunds
+        // recorded in the shop, such a refund is never taken as not made by itself.
+        $gatewayCents = RefundCheck::gatewayRefundedCents($order_id, $transactionId);
+        $shopCents = RefundCheck::refundedCents($opyID);
+        $expectedCents = ($gatewayCents !== null ? $gatewayCents : $shopCents) + (int) round($post['amount'] * 100);
+        $uncertainTotal = $gatewayCents === null || $gatewayCents !== $shopCents || RefundCheck::hasUnconfirmed($order_id, $opyID);
+
+        $lostAnswer = false;
         try {
             $response = $paynetApi->return($data, $payment_payneteasy_payment_method, $sandbox, $action_url, $payment_payneteasy_endpoint_id);
         } catch (\Throwable $e) {
-            $this->showError('The refund could not be sent to PaynetEasy. Please try again later.');
+            // Not sent (no connection, refused): nothing is recorded, the refund may be sent again.
+            // Sent without an answer: the gateway may have made it, it is checked below.
+            if (!($e instanceof \common\modules\orderPayment\payneteasy\api\PaynetRequestException) || !$e->isRequestSent()) {
+                $this->showError('The refund could not be sent to PaynetEasy. Please try again later.');
+            }
+            $lostAnswer = true;
+            $response = [];
         }
 
-        if (in_array(trim((string)($response['type'] ?? '')), ['error', 'validation-error'], true) || trim((string)($response['status'] ?? '')) === 'error') {
-            $this->showError($response['error-message'] ?? 'PaynetEasy refused the refund.');
-        }
-        // Only an answer that accepted this refund request (it has a serial number)
-        if (trim((string)($response['type'] ?? '')) !== 'async-response' || trim((string)($response['serial-number'] ?? '')) === '') {
-            $this->showError('PaynetEasy did not accept the refund. Check the payment in the PaynetEasy account.');
+        if (!$lostAnswer) {
+            if (in_array(trim((string)($response['type'] ?? '')), ['error', 'validation-error'], true) || trim((string)($response['status'] ?? '')) === 'error') {
+                $this->showError($response['error-message'] ?? 'PaynetEasy refused the refund.');
+            }
+            // Only an answer that accepted this refund request (it has a serial number)
+            if (trim((string)($response['type'] ?? '')) !== 'async-response' || trim((string)($response['serial-number'] ?? '')) === '') {
+                $this->showError('PaynetEasy did not accept the refund. Check the payment in the PaynetEasy account.');
+            }
         }
 
         // The refund is processed asynchronously: wait briefly for the final answer.
@@ -289,7 +307,13 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         $refundConfirmed = false;
         for ($i = 0; $i < 5; $i++) {
             try {
-                $result = RefundCheck::ask($order_id, $transactionId, $refundSerial);
+                if ($lostAnswer) {
+                    // Without the answer only the refunded total of the payment tells it; a smaller
+                    // total is not final yet (the refund may still be processed)
+                    $result = RefundCheck::askTotal($order_id, $transactionId, $expectedCents) === 'approved' ? 'approved' : '';
+                } else {
+                    $result = RefundCheck::ask($order_id, $transactionId, $refundSerial);
+                }
             } catch (\Throwable $e) {
                 break;
             }
@@ -348,9 +372,11 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             $orderPayment->orders_payment_currency_rate = (float) $currency_value;
             $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($orderInstance));
             $orderPayment->orders_payment_transaction_status = $refundConfirmed ? 'OK' : RefundCheck::PENDING;
-            $orderPayment->orders_payment_transaction_commentary = $refundConfirmed ? '' : 'PaynetEasy accepted the refund but has not confirmed it yet. It is counted as refunded once PaynetEasy confirms it.';
+            $orderPayment->orders_payment_transaction_commentary = $refundConfirmed ? ''
+                : ($lostAnswer ? 'PaynetEasy did not answer the refund request; its result is not known yet.'
+                    : 'PaynetEasy accepted the refund but has not confirmed it yet. It is counted as refunded once PaynetEasy confirms it.');
             $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
-            $orderPayment->orders_payment_transaction_full = json_encode($response);
+            $orderPayment->orders_payment_transaction_full = json_encode($lostAnswer ? RefundCheck::lostAnswer($expectedCents, $uncertainTotal) : $response);
             global $login_id;
             $orderPayment->orders_payment_admin_create = (int)$login_id;
 
@@ -387,7 +413,9 @@ class PayneteasyController extends \backend\controllers\Sceleton {
 
                 }
 
-                if ($refundConfirmed) {
+                if ($lostAnswer && !$refundConfirmed) {
+                    $message = '<h2>Warning!</h2><p>PaynetEasy did not answer the refund request of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ', so its result is not known. It is kept as pending: it is counted as refunded once PaynetEasy shows it' . ($uncertainTotal ? '' : ', or taken as not made if PaynetEasy still shows no such refund 30 minutes after it was sent') . '. If PaynetEasy does not show its refunded total, check the refund in the PaynetEasy account and set the status of the refund record by hand. No new refund of this payment can be sent before that: open the payment again later to check it.</p>';
+                } elseif ($refundConfirmed) {
                     $message = '<h2>Success!</h2><p>The refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' has been confirmed by PaynetEasy.</p>';
                 } else {
                     $message = '<h2>Warning!</h2><p>PaynetEasy accepted the refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' but has not confirmed it yet. It is kept as pending and counted as refunded once PaynetEasy confirms it; the order status is not changed now. No new refund of this payment can be sent before that: open the payment again later to check it.</p>';
