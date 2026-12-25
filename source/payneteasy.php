@@ -29,7 +29,8 @@ class payneteasy extends ModulePayment {
     private $adoptRequestFailed = false;
     /** @var array Status of each attempt the gateway named in the last status check, by gateway id */
     private $checkedStates = [];
-    /** @var array Attempts whose money the gateway reported returned or cancelled, by gateway id */
+    /** @var array Attempts whose money the gateway reported returned or cancelled, by gateway id:
+     *  the operation and the refunded total of the answer */
     private $reversedAttempts = [];
 
     /**
@@ -1251,9 +1252,14 @@ class payneteasy extends ModulePayment {
 
             // Every attempt whose money was returned gets its own note, whichever attempt decides
             $decisive = preg_replace('/[^0-9]/', '', (string) ($status['paynet-order-id'] ?? ''));
-            foreach (array_keys($this->reversedAttempts) as $reversedId) {
+            foreach ($this->reversedAttempts as $reversedId => $reversal) {
                 // A failed note does not stop the result: it is written at the next check
                 try {
+                    // A refund made in the shop: the gateway shows exactly the refunds the shop
+                    // recorded for this payment, nothing to check
+                    if ($paid && $this->isShopRefund($order, (string) $reversedId, $reversal)) {
+                        continue;
+                    }
                     $this->noteReversal($order, (string) $reversedId, $paid, $raw === 'reversed' && (string) $reversedId === $decisive);
                 } catch (\Throwable $e) {
                     $this->logFailure('the note about a returned payment was not written', $e, $order->order_id);
@@ -1343,6 +1349,40 @@ class payneteasy extends ModulePayment {
         } finally {
             tep_db_query("SELECT RELEASE_LOCK('" . $lock . "')");
         }
+    }
+
+    /**
+     * Whether a returned payment is explained by the refunds made in the shop: the operation is
+     * a refund (reversal; not a chargeback, cancel or void) and the refunded total the gateway
+     * shows equals the refunds of this payment recorded in the shop: the counted ones, or the
+     * counted and the pending ones (a pending refund may not be made at the gateway yet).
+     */
+    private function isShopRefund($order, $paynetId, $reversal)
+    {
+        if (!is_array($reversal) || ($reversal['type'] ?? '') !== 'reversal'
+            || !preg_match('/^\d+(\.\d+)?$/', (string) ($reversal['total'] ?? ''))) {
+            return false;
+        }
+        $counted = 0;
+        $pending = 0;
+        $found = false;
+        foreach (\common\models\OrdersPayment::find()->where([
+            'orders_payment_order_id'       => $order->order_id,
+            'orders_payment_module'         => $this->code,
+            'orders_payment_transaction_id' => $paynetId,
+            'orders_payment_status'         => [\common\helpers\OrderPayment::OPYS_REFUNDED, \common\helpers\OrderPayment::OPYS_PROCESSING],
+        ])->andWhere(['>', 'orders_payment_id_parent', 0])->all() as $record) {
+            $found = true;
+            $cents = (int) round((float) $record->orders_payment_amount * 100);
+            if ((int) $record->orders_payment_status === \common\helpers\OrderPayment::OPYS_REFUNDED) {
+                $counted += $cents;
+            } else {
+                $pending += $cents;
+            }
+        }
+        $total = (int) round((float) $reversal['total'] * 100);
+
+        return $found && ($total === $counted || $total === $counted + $pending);
     }
 
     /**
@@ -2106,7 +2146,10 @@ class payneteasy extends ModulePayment {
                 if ($reversed === null) {
                     $reversed = $response;
                 }
-                $this->reversedAttempts[(string) $paynet_order_id] = true;
+                $this->reversedAttempts[(string) $paynet_order_id] = [
+                    'type'  => strtolower(trim((string) ($response['transaction-type'] ?? ''))),
+                    'total' => is_scalar($response['total-reversal-amount'] ?? null) ? trim((string) $response['total-reversal-amount']) : '',
+                ];
                 continue;
             }
             if ($state === 'processing' && $processing === null) {
