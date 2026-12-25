@@ -17,6 +17,7 @@ use common\helpers\Translation;
 use common\classes\modules\ModulePayment;
 use Yii;
 use common\modules\orderPayment\payneteasy\api\PaynetApi;
+use common\modules\orderPayment\payneteasy\RefundCheck;
 
 /**
  * default controller to handle user requests.
@@ -32,6 +33,39 @@ class PayneteasyController extends \backend\controllers\Sceleton {
      * The backend controllers do not validate the CSRF token by default
      */
     public $enableCsrfValidation = true;
+
+    /**
+     * An earlier refund of the payment is accepted by the gateway but not confirmed yet
+     */
+    const PENDING_TEXT = 'An earlier refund of this payment is not confirmed by PaynetEasy yet. It is counted as refunded once PaynetEasy confirms it; no new refund can be sent before that. Open the payment again later to check it. If the PaynetEasy account shows its final result, the status of the refund record can also be set by hand.';
+
+    /**
+     * The order of a payment record, with the settings of its platform set up (the keys of the
+     * platform the order belongs to, not of a platform from the request); NULL when not found.
+     */
+    private function loadOrder($order_id)
+    {
+        $cartInstance = new \common\classes\shopping_cart((int)$order_id);
+        if (!is_object($cartInstance)) {
+            return null;
+        }
+        $managerInstance = \common\services\OrderManager::loadManager($cartInstance);
+        if (!is_object($managerInstance)) {
+            return null;
+        }
+        $orderInstance = $managerInstance->getOrderInstanceWithId('\common\classes\Order', (int)$order_id);
+        if (!is_object($orderInstance)) {
+            return null;
+        }
+        $platformId = (int)($orderInstance->info['platform_id'] ?? 0);
+        if ($platformId <= 0) {
+            return null;
+        }
+        Yii::$app->get('platform')->config($platformId)->constant_up();
+        $managerInstance->set('platform_id', $platformId);
+
+        return $orderInstance;
+    }
     
     function showError($error_message) {
         $result = array(
@@ -59,6 +93,37 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             && (int) $paymentRecord["orders_payment_is_credit"] === 0
             && (int) $paymentRecord["orders_payment_id_parent"] === 0
             && (int) $paymentRecord["orders_payment_status"] === \common\helpers\OrderPayment::OPYS_SUCCESSFUL) {
+            // A refund of the payment that the gateway has not confirmed yet is asked about first
+            $orderId = (int) $paymentRecord["orders_payment_order_id"];
+            if (RefundCheck::pendingRecords($orderId, $paymentRecord["orders_payment_id"])) {
+                if (!RefundCheck::lock($paymentRecord["orders_payment_id"], 10)) {
+                    echo json_encode(array(
+                        'amount' => '0.00',
+                        'message' => 'Another refund of this payment is being made. Open the payment again in a minute.',
+                        'pending' => true,
+                        'error' => false
+                    ));
+                    return;
+                }
+                try {
+                    $orderInstance = $this->loadOrder($orderId);
+                    if (is_object($orderInstance)) {
+                        RefundCheck::checkPayment($paymentRecord, $orderInstance);
+                    }
+                } finally {
+                    RefundCheck::unlock($paymentRecord["orders_payment_id"]);
+                }
+                if (RefundCheck::blocksNewRefund($orderId, $paymentRecord["orders_payment_id"])) {
+                    echo json_encode(array(
+                        'amount' => '0.00',
+                        'message' => self::PENDING_TEXT,
+                        'pending' => true,
+                        'error' => false
+                    ));
+                    return;
+                }
+                $paymentRecord = \common\helpers\OrderPayment::getRecord($paymentRecord["orders_payment_id"]);
+            }
             $orderPaymentAmountAvailable = \common\helpers\OrderPayment::getAmountAvailable($paymentRecord);
             $result = array(
                 'amount' => sprintf("%1.2f",$orderPaymentAmountAvailable),
@@ -127,43 +192,37 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             $currency_value = $paymentRecord["orders_payment_currency_rate"];
             $payment        = json_decode($paymentRecord["orders_payment_transaction_full"], true);
             $transactionId  = (string)$paymentRecord["orders_payment_transaction_id"];
-
-            $orderPaymentAmountAvailable = \common\helpers\OrderPayment::getAmountAvailable($paymentRecord);
-            // The gateway takes the amount in cents: a part of a cent is not a refund
-            $post['amount'] = round((float)$post['amount'], 2);
-            // Amounts are compared in cents: 10.10 and 10.1000001 are the same amount
-            $availableCents = (int) round((float)$orderPaymentAmountAvailable * 100);
-            if ((int) round($post['amount'] * 100) > $availableCents) {
-                $post['amount'] = $availableCents / 100;
-            }
-            if ((int) round($post['amount'] * 100) < 1) {
-                $this->showError('Amount already refunded!');
-            }
-            if ((int) round($post['amount'] * 100) < $availableCents) {
-                $partialRefund = true;
-            }
         } else {
             $this->showError('Parent payment record not found!');
         }
 
         if( !$order_id ) $this->showError('The order id is missing.');
 
-        $cartInstance = new \common\classes\shopping_cart((int)$order_id);
-        if (is_object($cartInstance)) {
-            $managerInstance = \common\services\OrderManager::loadManager($cartInstance);
-            if (is_object($managerInstance)) {
-                $orderInstance = $managerInstance->getOrderInstanceWithId('\common\classes\Order', (int)$order_id);
-                if (is_object($orderInstance)) {
-                    // The keys of the platform the order belongs to, not of a platform from the request
-                    $platformId = (int)($orderInstance->info['platform_id'] ?? 0);
-                    if ($platformId > 0) {
-                        Yii::$app->get('platform')->config($platformId)->constant_up();
-                        $managerInstance->set('platform_id', $platformId);
-                    }
-                }
-            }
+        $orderInstance = $this->loadOrder($order_id);
+        if (!is_object($orderInstance)) $this->showError('The platform of the order is not found.');
+
+        // An earlier refund the gateway has not confirmed yet is asked about first: no new
+        // refund is sent while its result is not known (a second refund could be made)
+        RefundCheck::checkPayment($paymentRecord, $orderInstance);
+        if (RefundCheck::blocksNewRefund($order_id, $opyID)) {
+            $this->showError(self::PENDING_TEXT);
         }
-        if (empty($platformId)) $this->showError('The platform of the order is not found.');
+
+        $paymentRecord = \common\helpers\OrderPayment::getRecord($opyID);
+        $orderPaymentAmountAvailable = \common\helpers\OrderPayment::getAmountAvailable($paymentRecord);
+        // The gateway takes the amount in cents: a part of a cent is not a refund
+        $post['amount'] = round((float)$post['amount'], 2);
+        // Amounts are compared in cents: 10.10 and 10.1000001 are the same amount
+        $availableCents = (int) round((float)$orderPaymentAmountAvailable * 100);
+        if ((int) round($post['amount'] * 100) > $availableCents) {
+            $post['amount'] = $availableCents / 100;
+        }
+        if ((int) round($post['amount'] * 100) < 1) {
+            $this->showError('Amount already refunded!');
+        }
+        if ((int) round($post['amount'] * 100) < $availableCents) {
+            $partialRefund = true;
+        }
 
         $sandbox = MODULE_PAYMENT_PAYNETEASY_SANDBOX;
         $action_url = MODULE_PAYMENT_PAYNETEASY_LIVE_URL;
@@ -229,37 +288,25 @@ class PayneteasyController extends \backend\controllers\Sceleton {
         $refundSerial = trim((string)($response['serial-number'] ?? ''));
         $refundConfirmed = false;
         for ($i = 0; $i < 5; $i++) {
-            $statusData = [
-                'login' => MODULE_PAYMENT_PAYNETEASY_LOGIN,
-                'client_orderid' => (string)$order_id,
-                'orderid' => $transactionId,
-            ];
-            $statusData['control'] = $this->signString($statusData['login'] . $statusData['client_orderid'] . $statusData['orderid'], MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY);
-            if ($refundSerial !== '') {
-                $statusData['by-request-sn'] = $refundSerial;
-            }
             try {
-                $state = $paynetApi->status($statusData, $payment_payneteasy_payment_method, $sandbox, $action_url, $payment_payneteasy_endpoint_id);
+                $result = RefundCheck::ask($order_id, $transactionId, $refundSerial);
             } catch (\Throwable $e) {
                 break;
             }
-            $final = trim((string)($state['status'] ?? ''));
-            if (in_array($final, ['declined', 'error', 'filtered'], true)) {
+            if ($result === 'declined') {
                 // Declined: nothing is recorded
-                $this->showError($state['error-message'] ?? 'PaynetEasy declined the refund.');
+                $this->showError('PaynetEasy declined the refund.');
             }
             // Confirmed only by an approved reversal that answers this refund request
-            $refundConfirmed = $final === 'approved'
-                && trim((string)($state['transaction-type'] ?? '')) === 'reversal'
-                && $refundSerial !== ''
-                && trim((string)($state['by-request-sn'] ?? '')) === $refundSerial;
-            if ($refundConfirmed) {
+            if ($result === 'approved') {
+                $refundConfirmed = true;
                 break;
             }
             sleep(1);
         }
-        // Not confirmed after the wait: the gateway accepted the request, so the refund
-        // is still recorded (a second attempt would send a second refund), with a warning.
+        // Not confirmed after the wait: the gateway accepted the request. The refund is kept as
+        // a pending record, not counted as refunded until the gateway confirms it (RefundCheck);
+        // no new refund of the payment is sent while it is pending.
 
         {
             $currencies = \Yii::$container->get('currencies');
@@ -295,13 +342,13 @@ class PayneteasyController extends \backend\controllers\Sceleton {
             $orderPayment->orders_payment_order_id = $order_id;
             $orderPayment->orders_payment_is_credit = 0;
             $orderPayment->deferred = 0;
-            $orderPayment->orders_payment_status = \common\helpers\OrderPayment::OPYS_REFUNDED;
+            $orderPayment->orders_payment_status = $refundConfirmed ? \common\helpers\OrderPayment::OPYS_REFUNDED : \common\helpers\OrderPayment::OPYS_PROCESSING;
             $orderPayment->orders_payment_amount = $post['amount'];
             $orderPayment->orders_payment_currency = trim($order_currency);
             $orderPayment->orders_payment_currency_rate = (float) $currency_value;
             $orderPayment->orders_payment_snapshot = json_encode(\common\helpers\OrderPayment::getOrderPaymentSnapshot($orderInstance));
-            $orderPayment->orders_payment_transaction_status = $refundConfirmed ? 'OK' : 'Not confirmed';
-            $orderPayment->orders_payment_transaction_commentary = $refundConfirmed ? '' : 'PaynetEasy accepted the refund but has not confirmed it yet. Check its final status in the PaynetEasy account.';
+            $orderPayment->orders_payment_transaction_status = $refundConfirmed ? 'OK' : RefundCheck::PENDING;
+            $orderPayment->orders_payment_transaction_commentary = $refundConfirmed ? '' : 'PaynetEasy accepted the refund but has not confirmed it yet. It is counted as refunded once PaynetEasy confirms it.';
             $orderPayment->orders_payment_date_create = date('Y-m-d H:i:s');
             $orderPayment->orders_payment_transaction_full = json_encode($response);
             global $login_id;
@@ -343,7 +390,7 @@ class PayneteasyController extends \backend\controllers\Sceleton {
                 if ($refundConfirmed) {
                     $message = '<h2>Success!</h2><p>The refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' has been confirmed by PaynetEasy.</p>';
                 } else {
-                    $message = '<h2>Warning!</h2><p>PaynetEasy accepted the refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' but has not confirmed it yet. The refund is recorded, the order status is not changed. Check its final status in the PaynetEasy account before refunding again.</p>';
+                    $message = '<h2>Warning!</h2><p>PaynetEasy accepted the refund of ' . htmlspecialchars($data['amount'] . ' ' . $data['currency'], ENT_QUOTES, 'UTF-8') . ' but has not confirmed it yet. It is kept as pending and counted as refunded once PaynetEasy confirms it; the order status is not changed now. No new refund of this payment can be sent before that: open the payment again later to check it.</p>';
                 }
                 echo json_encode(array(
                     'message' => $message,

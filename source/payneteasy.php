@@ -855,6 +855,11 @@ class payneteasy extends ModulePayment {
                 header('Retry-After: 60');
                 exit('retry');
             }
+            // A refund of the order that the gateway had not confirmed while the merchant waited
+            // is asked about now (the answer to the gateway does not depend on it)
+            if ($signed) {
+                \common\modules\orderPayment\payneteasy\RefundCheck::checkOrder($order);
+            }
             exit('OK');
         }
 

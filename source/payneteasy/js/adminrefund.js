@@ -81,7 +81,12 @@ $(document).ready(function () {
         $.fn.balancepayment = function() {
             $.post(payneteasy.balancepayment_url, $.fn.payneteasyRequest({ opyID: payneteasy.opyID }), function( data ) {
                 data = JSON.parse(data);
-                if( !data.error && Number(data.amount) <= 0 ) {
+                if( !data.error && data.pending ) {
+                    // An earlier refund is not confirmed yet: no refund button, the text only
+                    $('#order_payment_edit input[type="submit"]').parent().append($('<label class="btn btn-warning" style="float:left;white-space:normal;text-align:left;"></label>').text(data.message));
+                    $('textarea[name="orders_payment_transaction_commentary"]').val('');
+                }
+                else if( !data.error && Number(data.amount) <= 0 ) {
                     $('#order_payment_edit input[type="submit"]').parent().append('<label class="btn btn-danger" style="float:left;">'+data.message+'</label>');
                     $('#order_payment_edit input[type="submit"]').hide();
                     $('textarea[name="orders_payment_transaction_commentary"]').val('');
