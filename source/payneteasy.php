@@ -36,6 +36,8 @@ class payneteasy extends ModulePayment {
      * default values for translation
      */
     const TEXT_PAYMENT_TO_CHECK = 'The payment has to be checked by the shop. Please contact us.';
+    /** Seconds the server mark "3-D Secure page shown / step over" of a payment attempt is kept */
+    const THREE_DS_MARK_TTL = 3600;
 
     protected $defaultTranslationArray = [
         'MODULE_PAYMENT_PAYNETEASY_TEXT_TITLE' => 'PaynetEasy',
@@ -517,8 +519,7 @@ class payneteasy extends ModulePayment {
             }
             if (MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct' && !empty($status['html'])) {
                 // The 3-D Secure page of the gateway; it returns the customer to the result page
-                print $status['html'];
-                exit;
+                $this->showThreeDsPage($status);
             }
             // The customer waits on the result page until the gateway gives the result
             tep_redirect($this->resultUrl($order));
@@ -734,6 +735,11 @@ class payneteasy extends ModulePayment {
             }
             $this->waitPage((int) $orderId, 3);
         }
+        // A signed return or notification about a payment attempt: its 3-D Secure step is over,
+        // the result page does not show the page of the bank for it any more
+        if ($signed) {
+            $this->writeThreeDsMark((string) $_REQUEST['orderid']);
+        }
 
         // Only orders sent to the gateway by this module; a callback for a payment whose
         // answer to the payment request was lost is accepted once the gateway confirms it
@@ -871,6 +877,18 @@ class payneteasy extends ModulePayment {
             // the shop checks the payment
             $this->redirectToPaymentStep('unknown');
         }
+        // Direct mode: the 3-D Secure page that came after the customer was sent to this page is
+        // shown to the customer of the order once per payment attempt (notifications have been
+        // answered above; signed returns of the gateway never get it)
+        if (!$signed && MODULE_PAYMENT_PAYNETEASY_PAYMENT_METHOD == 'Direct'
+            && trim((string) ($status['status'] ?? '')) === 'processing'
+            && isset($status['html']) && is_string($status['html']) && trim($status['html']) !== ''
+            && $this->mayShowThreeDsPage($status)
+            && $this->writeThreeDsMark((string) $status['paynet-order-id'])) {
+            // Shown only when the server mark of the attempt was written: otherwise the next
+            // refresh could not know that the page was shown
+            $this->showThreeDsPage($status);
+        }
         // Not final yet (in progress, no usable answer, an operation that is not the sale):
         // the customer waits, the page asks again
         $this->waitPage((int) $order->order_id);
@@ -983,6 +1001,127 @@ class payneteasy extends ModulePayment {
         }
         // The home page of the shop (the Yii home address where the shop defines no home page file)
         tep_redirect(defined('FILENAME_DEFAULT') ? tep_href_link(FILENAME_DEFAULT, '', 'SSL') : \Yii::$app->getHomeUrl());
+        exit;
+    }
+
+    /**
+     * True when the 3-D Secure page of this payment attempt was shown neither in this session nor
+     * (by the server mark) anywhere else, and no signed request about the attempt came. Without a
+     * session or when the server mark can not be read the page is not shown here: the customer
+     * waits on the result page as before.
+     */
+    private function mayShowThreeDsPage(array $status)
+    {
+        $attempt = trim((string) ($status['paynet-order-id'] ?? ''));
+        if (!preg_match('/^[1-9][0-9]{0,19}$/', $attempt) || session_status() !== PHP_SESSION_ACTIVE) {
+            return false;
+        }
+        $shown = isset($_SESSION['payneteasy_3ds_shown']) && is_array($_SESSION['payneteasy_3ds_shown'])
+            ? $_SESSION['payneteasy_3ds_shown'] : [];
+        if (isset($shown[$attempt])) {
+            return false;
+        }
+
+        return $this->readThreeDsMark($attempt) === false;
+    }
+
+    /**
+     * The file of the server mark of a payment attempt (the folder of the claimWindow() files), or
+     * '' when the folder can not be used safely. The name ends with '.3ds': the cleanup of the
+     * window files does not remove it, the marks have their own lifetime (THREE_DS_MARK_TTL).
+     */
+    private function threeDsMarkFile($attempt)
+    {
+        if (!preg_match('/^[1-9][0-9]{0,19}$/', (string) $attempt)) {
+            return '';
+        }
+        $dir = rtrim(sys_get_temp_dir(), '/') . '/payneteasy_window_' . (function_exists('posix_geteuid') ? posix_geteuid() : 'u');
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return '';
+        }
+        // A directory of another user or a link in the shared temporary folder is not used
+        if (is_link($dir) || (function_exists('posix_geteuid') && @fileowner($dir) !== posix_geteuid())) {
+            return '';
+        }
+
+        // Now and then the marks that ended long ago are removed
+        if (mt_rand(1, 100) === 1) {
+            foreach ((array) glob($dir . '/*.3ds') as $old) {
+                if (is_string($old) && preg_match('/\/[0-9a-f]{64}\.3ds$/', $old) && !is_link($old)
+                    && @filemtime($old) < time() - self::THREE_DS_MARK_TTL) {
+                    @unlink($old);
+                }
+            }
+        }
+
+        // The control key of the shop is part of the hash, as for the window files
+        $file = $dir . '/' . hash('sha256', 'osc4|' . (string) MODULE_PAYMENT_PAYNETEASY_CONTROL_KEY . '|3ds|' . (string) $attempt) . '.3ds';
+
+        return is_link($file) ? '' : $file;
+    }
+
+    /**
+     * The server mark of a payment attempt: true when it was set within THREE_DS_MARK_TTL,
+     * false when there is none, null when it can not be read.
+     */
+    private function readThreeDsMark($attempt)
+    {
+        $file = $this->threeDsMarkFile($attempt);
+        if ($file === '') {
+            return null;
+        }
+        clearstatcache(true, $file);
+        if (!file_exists($file)) {
+            return false;
+        }
+        $time = @filemtime($file);
+        if ($time === false) {
+            return null;
+        }
+
+        return $time >= time() - self::THREE_DS_MARK_TTL;
+    }
+
+    /**
+     * Sets the server mark of a payment attempt; false when it could not be written.
+     */
+    private function writeThreeDsMark($attempt)
+    {
+        $file = $this->threeDsMarkFile($attempt);
+        if ($file === '') {
+            return false;
+        }
+
+        return @file_put_contents($file, (string) time()) !== false && @touch($file);
+    }
+
+    /**
+     * Outputs the 3-D Secure page of the gateway (it returns the customer to the result page) and
+     * remembers in the session and on the server (writeThreeDsMark()) that the page of this payment
+     * attempt was shown: a used page of the bank is not posted again, the result page shows the
+     * waiting page instead.
+     *
+     * @return never
+     */
+    private function showThreeDsPage(array $status)
+    {
+        $attempt = trim((string) ($status['paynet-order-id'] ?? ''));
+        // A failed mark does not stop the page here: after the sale it is the only chance to
+        // show it, the result page then does not show it (it can not read or write the mark)
+        $this->writeThreeDsMark($attempt);
+        if ($attempt !== '' && session_status() === PHP_SESSION_ACTIVE) {
+            $shown = isset($_SESSION['payneteasy_3ds_shown']) && is_array($_SESSION['payneteasy_3ds_shown'])
+                ? $_SESSION['payneteasy_3ds_shown'] : [];
+            $shown[$attempt] = time();
+            // A few recent attempts are enough
+            arsort($shown);
+            $_SESSION['payneteasy_3ds_shown'] = array_slice($shown, 0, 10, true);
+        }
+        if (!headers_sent()) {
+            header('Cache-Control: no-store, no-cache, must-revalidate');
+            header('Pragma: no-cache');
+        }
+        print $status['html'];
         exit;
     }
 
